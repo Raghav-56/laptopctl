@@ -19,6 +19,7 @@ import uuid
 INSTALL_PATH = Path('/usr/local/libexec/laptopctl-ram')
 STATE_DIR = Path('/run/laptopctl-ram')
 LIMITS = ('MemoryHigh', 'MemoryMax', 'MemorySwapMax')
+COMMAND_TIMEOUT = 120
 
 
 class RamError(Exception):
@@ -26,7 +27,11 @@ class RamError(Exception):
 
 
 def command(*args):
-    result = subprocess.run(args, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        result = subprocess.run(args, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                timeout=COMMAND_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise RamError(f'{args[0]} did not finish within {COMMAND_TIMEOUT} seconds') from None
     if result.returncode:
         raise RamError(result.stderr.strip() or f'{args[0]} exited with status {result.returncode}')
     return result.stdout.strip()
@@ -35,8 +40,13 @@ def command(*args):
 def memory_info():
     values = {}
     for line in Path('/proc/meminfo').read_text().splitlines():
-        key, value = line.split(':', 1)
-        values[key] = int(value.split()[0]) * 1024
+        key, _, value = line.partition(':')
+        fields = value.split()
+        if fields and fields[0].isdigit():
+            values[key.strip()] = int(fields[0]) * (1024 if fields[1:] == ['kB'] else 1)
+    missing = [key for key in ('MemTotal', 'MemAvailable', 'SwapTotal', 'SwapFree') if key not in values]
+    if missing:
+        raise RamError(f'cannot read {", ".join(missing)} from /proc/meminfo')
     return values
 
 
@@ -91,6 +101,10 @@ def properties(uid):
     values = dict(line.split('=', 1) for line in text.splitlines() if '=' in line)
     if not all(key in values for key in LIMITS):
         raise RamError(f'cannot read memory controls for {slice_name(uid)}')
+    for key, value in values.items():
+        allowed = ('infinity',) if key in LIMITS else ('[not set]',)
+        if not value.isdigit() and value not in allowed:
+            raise RamError(f'unexpected {key} value for {slice_name(uid)}: {value!r}')
     return values
 
 
