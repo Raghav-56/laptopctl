@@ -1,15 +1,60 @@
 #!/usr/bin/env bash
 
+# Prefix for the /sys and /proc files read by status commands. Tests point it
+# at a fixture tree; controls that write to /sys always use the real paths.
+HOST_ROOT=${LAPTOPCTL_HOST_ROOT:-}
+
+# Run a read-only query with a time limit so a wedged daemon cannot hang status.
+probe() {
+    local limit=${LAPTOPCTL_PROBE_TIMEOUT:-5}
+    [[ "$limit" =~ ^[1-9][0-9]*$ ]] || limit=5
+    if command -v timeout >/dev/null 2>&1; then
+        timeout --kill-after=2 "$limit" "$@"
+    else
+        "$@"
+    fi
+}
+
+timed_out() {
+    [ "$1" -eq 124 ] || [ "$1" -eq 137 ]
+}
+
+# Print "unavailable (REASON)" from a failed query's exit status and output.
+unavailable() {
+    local result=$1 output=$2 reason
+    if timed_out "$result"; then
+        reason="timed out"
+    else
+        reason=$(printf '%s\n' "$output" | awk 'NF { sub(/^[[:space:]]+/, ""); print substr($0, 1, 100); exit }')
+        reason=${reason:-exit $result}
+    fi
+    printf 'unavailable (%s)\n' "$reason"
+}
+
 svc_state() {
-    systemctl is-active "$1" 2>/dev/null || true
+    local state
+    state=$(probe systemctl is-active "$1" 2>/dev/null)
+    printf '%s\n' "${state:-unknown}"
+}
+
+user_manager_reachable() {
+    probe systemctl --user show-environment >/dev/null 2>&1
+}
+
+default_target() {
+    local target
+    target=$(probe systemctl get-default 2>/dev/null)
+    printf '%s\n' "${target:-unknown}"
 }
 
 rdp_backend() {
     case "${LAPTOPCTL_RDP_BACKEND:-auto}" in
         krdp|xrdp) printf '%s\n' "$LAPTOPCTL_RDP_BACKEND" ;;
         auto)
-            if systemctl --user is-enabled --quiet app-org.kde.krdpserver.service 2>/dev/null ||
-               systemctl --user is-active --quiet app-org.kde.krdpserver.service 2>/dev/null; then
+            if ! user_manager_reachable; then
+                echo unknown
+            elif probe systemctl --user is-enabled --quiet app-org.kde.krdpserver.service 2>/dev/null ||
+                 probe systemctl --user is-active --quiet app-org.kde.krdpserver.service 2>/dev/null; then
                 echo krdp
             else
                 echo xrdp
@@ -19,9 +64,14 @@ rdp_backend() {
     esac
 }
 
+no_user_manager() {
+    printf 'Cannot reach the user service manager, so KRdp state is unknown.\n' >&2
+    printf 'Run this from the desktop account'"'"'s login session, or set LAPTOPCTL_RDP_BACKEND=xrdp to use xrdp.\n' >&2
+}
+
 gui_summary() {
     local manager
-    manager=$(systemctl show display-manager.service -p Id --value 2>/dev/null)
+    manager=$(probe systemctl show display-manager.service -p Id --value 2>/dev/null)
     printf '%s=%s\n' "${manager:-display-manager.service}" "$(svc_state display-manager.service)"
 }
 
@@ -29,7 +79,11 @@ rdp_summary() {
     local backend
     backend=$(rdp_backend) || return
     if [ "$backend" = krdp ]; then
-        printf 'KRdp (user)=%s\n' "$(systemctl --user is-active app-org.kde.krdpserver.service 2>/dev/null || true)"
+        local state
+        state=$(probe systemctl --user is-active app-org.kde.krdpserver.service 2>/dev/null)
+        printf 'KRdp (user)=%s\n' "${state:-unknown}"
+    elif [ "$backend" = unknown ]; then
+        printf 'KRdp (user)=unknown (no user service manager), xrdp=%s, sesman=%s\n' "$(svc_state xrdp)" "$(svc_state xrdp-sesman)"
     else
         printf 'xrdp=%s, sesman=%s\n' "$(svc_state xrdp)" "$(svc_state xrdp-sesman)"
     fi
@@ -38,7 +92,10 @@ rdp_summary() {
 rdp_change() {
     local backend
     backend=$(rdp_backend) || return
-    if [ "$backend" = krdp ]; then
+    if [ "$backend" = unknown ]; then
+        no_user_manager
+        return 1
+    elif [ "$backend" = krdp ]; then
         if [ "$1" = start ] && ! systemctl --user is-active --quiet plasma-core.target; then
             printf 'KDE is not running. Start it with laptopctl gui on first.\n' >&2
             return 1
@@ -54,7 +111,11 @@ rdp_change() {
 rdp_status() {
     local backend
     backend=$(rdp_backend) || return
-    if [ "$backend" = krdp ]; then
+    if [ "$backend" = unknown ]; then
+        no_user_manager
+        systemctl status xrdp xrdp-sesman --no-pager
+        return 1
+    elif [ "$backend" = krdp ]; then
         systemctl --user status app-org.kde.krdpserver.service --no-pager
     else
         systemctl status xrdp xrdp-sesman --no-pager
@@ -63,13 +124,14 @@ rdp_status() {
 
 battery_status() {
     found=0
-    for battery in /sys/class/power_supply/*; do
+    for battery in "$HOST_ROOT"/sys/class/power_supply/*; do
         [ -r "$battery/type" ] || continue
         [ "$(cat "$battery/type" 2>/dev/null)" = "Battery" ] || continue
         found=1
         name=$(basename "$battery")
-        capacity=$(cat "$battery/capacity" 2>/dev/null || echo "?")
-        status=$(cat "$battery/status" 2>/dev/null || true)
+        capacity=$(cat "$battery/capacity" 2>/dev/null)
+        [[ "$capacity" =~ ^[0-9]+$ ]] || capacity="?"
+        status=$(head -n 1 "$battery/status" 2>/dev/null | tr -cd '[:alnum:] _-')
         if [ -n "$status" ]; then
             printf '%s: %s%% (%s)\n' "$name" "$capacity" "$status"
         else
@@ -83,7 +145,7 @@ power_source() {
     battery_found=0
     external_found=0
     external_type=""
-    for supply in /sys/class/power_supply/*; do
+    for supply in "$HOST_ROOT"/sys/class/power_supply/*; do
         [ -r "$supply/type" ] || continue
         supply_type=$(cat "$supply/type" 2>/dev/null)
         case "$supply_type" in
@@ -106,12 +168,12 @@ power_source() {
 }
 
 disk_status() {
-    df -hP / 2>/dev/null | awk 'NR == 2 { printf "%s used / %s, %s free (%s)\n", $3, $2, $4, $5; found=1 } END { if (!found) print "unavailable" }'
+    probe df -hP / 2>/dev/null | awk 'NR == 2 && NF >= 6 { printf "%s used / %s, %s free (%s)\n", $3, $2, $4, $5; found=1 } END { if (!found) print "unavailable" }'
 }
 
 uptime_status() {
     uptime_text=$(uptime -p 2>/dev/null || echo "unavailable")
-    load_text=$(awk '{ printf "%s, %s, %s", $1, $2, $3 }' /proc/loadavg 2>/dev/null)
+    load_text=$(awk 'NR == 1 && $3 != "" { printf "%s, %s, %s", $1, $2, $3 }' "$HOST_ROOT/proc/loadavg" 2>/dev/null)
     if [ -n "$load_text" ]; then
         printf "%s | load %s\n" "$uptime_text" "$load_text"
     else
@@ -121,13 +183,13 @@ uptime_status() {
 
 thermal_status() {
     found=0
-    for zone in /sys/class/thermal/thermal_zone*; do
+    for zone in "$HOST_ROOT"/sys/class/thermal/thermal_zone*; do
         [ -r "$zone/type" ] && [ -r "$zone/temp" ] || continue
         zone_type=$(cat "$zone/type" 2>/dev/null)
         zone_temp=$(cat "$zone/temp" 2>/dev/null)
         [[ "$zone_temp" =~ ^-?[0-9]+$ ]] || continue
         [ "$found" -eq 0 ] || printf '; '
-        printf '%s %s' "$zone_type" "$(awk -v temp="$zone_temp" 'BEGIN { printf "%.1f°C", temp / 1000 }')"
+        printf '%s %s' "${zone_type:-zone}" "$(awk -v temp="$zone_temp" 'BEGIN { printf "%.1f°C", temp / 1000 }')"
         found=1
     done
     if [ "$found" -eq 1 ]; then
@@ -137,10 +199,59 @@ thermal_status() {
     fi
 }
 
+lid_status() {
+    local state
+    state=$(awk '$1 == "state:" && NF == 2 { if (n++) printf ", "; printf "%s", $2 } END { if (n) print "" }' \
+        "$HOST_ROOT"/proc/acpi/button/lid/*/state 2>/dev/null)
+    printf '%s\n' "${state:-unknown}"
+}
+
+tailscale_status() {
+    local output result
+    if ! command -v tailscale >/dev/null 2>&1; then
+        echo "unavailable (tailscale is not installed)"
+        return
+    fi
+    output=$(probe tailscale status --self 2>&1)
+    result=$?
+    if [ "$result" -eq 0 ]; then
+        printf '%s\n' "$output"
+    else
+        unavailable "$result" "$output"
+    fi
+}
+
+network_devices() {
+    local output result
+    if ! command -v nmcli >/dev/null 2>&1; then
+        echo "unavailable (nmcli is not installed)"
+        return
+    fi
+    output=$(probe nmcli -t -f DEVICE,TYPE,STATE device 2>&1)
+    result=$?
+    if [ "$result" -ne 0 ]; then
+        unavailable "$result" "$output"
+    elif [ "${1:-}" = --connected ]; then
+        printf '%s\n' "$output" | awk -F: 'NF >= 3 && $3 == "connected" { if (n++) printf ", "; printf "%s", $1 } END { if (!n) printf "no connected devices"; print "" }'
+    else
+        printf '%s\n' "$output"
+    fi
+}
+
+memory_summary() {
+    free -h 2>/dev/null | awk '
+        $1 == "Mem:" && NF >= 7 { printf "RAM:       %s available / %s total\n", $7, $2; ram = 1 }
+        $1 == "Swap:" && NF >= 3 { printf "Swap:      %s used / %s total\n", $3, $2; swap = 1 }
+        END {
+            if (!ram) print "RAM:       unavailable"
+            if (!swap) print "Swap:      unavailable"
+        }'
+}
+
 show_all_status() {
     echo "=== GUI ==="
     printf "Desktop:      %s\n" "$(gui_summary)"
-    printf "Default boot: %s\n" "$(systemctl get-default)"
+    printf "Default boot: %s\n" "$(default_target)"
 
     echo
     echo "=== RDP ==="
@@ -153,7 +264,7 @@ show_all_status() {
 
     echo
     echo "=== Lid ==="
-    cat /proc/acpi/button/lid/*/state 2>/dev/null || echo "unknown"
+    lid_status
 
     echo
     echo "=== Battery ==="
@@ -168,7 +279,7 @@ show_all_status() {
 
     echo
     echo "=== Backlight ==="
-    for b in /sys/class/backlight/*; do
+    for b in "$HOST_ROOT"/sys/class/backlight/*; do
         [ -d "$b" ] || continue
 
         power=$(cat "$b/bl_power" 2>/dev/null || echo "?")
@@ -205,20 +316,19 @@ show_all_status() {
 
     echo
     echo "=== Network ==="
-    nmcli -t -f DEVICE,TYPE,STATE device 2>/dev/null
+    network_devices
 
     echo
     echo "=== Tailscale ==="
-    tailscale status --self 2>/dev/null || echo "unavailable"
+    tailscale_status
 }
 
 show_status() {
-    printf "Boot:      %s\n" "$(systemctl get-default)"
+    printf "Boot:      %s\n" "$(default_target)"
     printf "GUI:       %s\n" "$(gui_summary)"
     printf "RDP:       %s\n" "$(rdp_summary)"
 
-    lid=$(cat /proc/acpi/button/lid/*/state 2>/dev/null || echo "unknown")
-    printf "Lid:       %s\n" "$lid"
+    printf "Lid:       %s\n" "$(lid_status)"
     printf "Battery:   %s\n" "$(battery_status | paste -sd ';' -)"
     printf "Power:     %s\n" "$(power_source)"
     printf "Disk:      %s\n" "$(disk_status)"
@@ -226,7 +336,7 @@ show_status() {
     printf "Temp:      %s\n" "$(thermal_status)"
 
     found_backlight=0
-    for b in /sys/class/backlight/*; do
+    for b in "$HOST_ROOT"/sys/class/backlight/*; do
         [ -d "$b" ] || continue
         found_backlight=1
         power=$(cat "$b/bl_power" 2>/dev/null || echo "?")
@@ -239,30 +349,39 @@ show_status() {
     done
     [ "$found_backlight" -eq 1 ] || echo "Backlight: unavailable"
 
-    free -h | awk 'NR == 1 { next } NR == 2 { printf "RAM:       %s available / %s total\n", $7, $2 } NR == 3 { printf "Swap:      %s used / %s total\n", $3, $2 }'
-    if command -v nmcli >/dev/null 2>&1; then
-        printf "Network:   "
-        nmcli -t -f DEVICE,STATE device 2>/dev/null | awk -F: '$2 == "connected" { if (n++) printf ", "; printf "%s", $1 } END { if (!n) printf "no connected devices"; print "" }'
-    else
-        echo "Network:   unavailable"
-    fi
+    memory_summary
+    printf "Network:   %s\n" "$(network_devices --connected)"
 }
 
 show_sessions() {
     exclude_xrdp=${1:-}
     [ "$exclude_xrdp" = "-x" ] && exclude_xrdp="--exclude-xrdp"
+    local listing result details
+    listing=$(probe loginctl list-sessions --no-legend)
+    result=$?
+    if [ "$result" -ne 0 ]; then
+        printf 'Cannot list login sessions: %s\n' "$(unavailable "$result" '')" >&2
+        return 1
+    fi
     printf "ID  USER      SERVICE       TYPE  REMOTE  STATE\n"
     found=0
 
-    for id in $(loginctl list-sessions --no-legend 2>/dev/null | awk '{print $1}'); do
-        user=$(loginctl show-session "$id" -p Name --value)
-        service=$(loginctl show-session "$id" -p Service --value)
+    for id in $(printf '%s\n' "$listing" | awk '$1 ~ /^[[:alnum:]_.-]+$/ { print $1 }'); do
+        # A session can end between listing and lookup; skip it if so.
+        details=$(probe loginctl show-session "$id" -p Name -p Service -p Type -p Remote -p State 2>/dev/null) || continue
+        user="" service="" type="" remote="" state=""
+        while IFS='=' read -r key value; do
+            case "$key" in
+                Name) user=$value ;;
+                Service) service=$value ;;
+                Type) type=$value ;;
+                Remote) remote=$value ;;
+                State) state=$value ;;
+            esac
+        done <<< "$details"
         if [ "$exclude_xrdp" = "--exclude-xrdp" ] && [ "$service" = "xrdp-sesman" ]; then
             continue
         fi
-        type=$(loginctl show-session "$id" -p Type --value)
-        remote=$(loginctl show-session "$id" -p Remote --value)
-        state=$(loginctl show-session "$id" -p State --value)
 
         found=1
         printf "%-3s %-9s %-13s %-5s %-7s %s\n" \
@@ -442,10 +561,13 @@ case "${1:-status}" in
                 ;;
             status)
                 [ "$#" -eq 2 ] || usage_error 'too many arguments' 'laptopctl backlight status'
-                for b in /sys/class/backlight/*; do
+                found_backlight=0
+                for b in "$HOST_ROOT"/sys/class/backlight/*; do
                     [ -d "$b" ] || continue
-                    echo "$(basename "$b"): power=$(cat "$b/bl_power") brightness=$(cat "$b/brightness")"
+                    found_backlight=1
+                    echo "$(basename "$b"): power=$(cat "$b/bl_power" 2>/dev/null || echo "?") brightness=$(cat "$b/brightness" 2>/dev/null || echo "?")"
                 done
+                [ "$found_backlight" -eq 1 ] || echo "No backlight devices."
                 ;;
             --help|-h) show_help ;;
             *) usage_error "unknown backlight action: ${2:-<missing>}" 'laptopctl backlight {on|off|status}' ;;
