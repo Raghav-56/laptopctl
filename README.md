@@ -153,3 +153,9 @@ The hard limit applies to disk space owned by the user anywhere on the root file
 ## Platform notes
 
 This tool targets Linux systems that use systemd. Battery, lid, thermal, and backlight details depend on the hardware and kernel interfaces exposed by the machine, so some fields may report `unavailable`.
+
+## Tests
+
+`./check` runs every offline check. It covers Bash and POSIX syntax, ShellCheck when it is installed, and all unit tests. `test_status.py` runs the CLI against fake `systemctl`, `tailscale`, `nmcli`, `loginctl`, `df` and `free` commands, and `LAPTOPCTL_HOST_ROOT` points it at a fixture `/sys` and `/proc` tree. No test changes the real host, and the status tests read only the fixture tree. GitHub Actions runs `./check` on Ubuntu 22.04 and 24.04.
+
+Status queries have a time limit, so a wedged daemon cannot hang `laptopctl status`. `LAPTOPCTL_PROBE_TIMEOUT` sets it in whole seconds; the default is 5. Tailscale and network queries that fail or time out are reported as `unavailable (REASON)`. Service and boot-target queries fall back to `unknown`. When the user service manager cannot be reached, for example over SSH without a login session, `rdp` reports the KRdp state as unknown. `rdp on` and `rdp off` then refuse to act until you set `LAPTOPCTL_RDP_BACKEND`.
