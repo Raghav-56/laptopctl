@@ -93,6 +93,10 @@ class RamCommands(unittest.TestCase):
         state = ram.read_state(61111)
         self.applied.clear()
         self.calls.clear()
+        self.values['MemoryCurrent'] = str(9 * G)  # over the new cap: the boost is still the first thing named
+        with self.assertRaisesRegex(ram.RamError, 'temporary increase until .*laptopctl ram restore test-account'):
+            self.change('set', 'test-account', '8G')
+        self.values['MemoryCurrent'] = str(G)
         with self.assertRaisesRegex(ram.RamError, 'temporary increase until .*laptopctl ram restore test-account'):
             self.change('set', 'test-account', '10G', '--high', '8G', '--swap', '3G')
         self.assertEqual((self.applied, self.calls), ([], []))
@@ -119,6 +123,19 @@ class RamCommands(unittest.TestCase):
         self.fail_timer = False
         self.assertTrue(ram.restore(61111, old['token']))
         self.assertEqual(self.values['MemoryMax'], str(8 * G))
+
+    def test_renewal_stops_the_old_timer_after_the_new_caps(self):
+        """S44: renewal applies the new caps before stopping the old timer, so its cleanup does not delay them."""
+        self.change('boost', 'test-account', '12G')
+        old = ram.read_state(61111)
+        self.calls.clear()
+        _, command, apply = self.logged()
+        with patch.object(ram, 'command', command), patch.object(ram, 'apply', apply):
+            self.change('boost', 'test-account', '14G')
+        touched = [i for i, c in enumerate(self.calls) if any(old['timer'] in str(arg) for arg in c)]
+        applied = [i for i, c in enumerate(self.calls) if c == ('apply', 14 * G, True)]
+        self.assertTrue(touched and applied, self.calls)
+        self.assertGreater(min(touched), max(applied), self.calls)
 
     def test_failed_boost_cleanup_keeps_new_timer(self):
         """S39: if applying a boost and then its cleanup fail, the new timer is not stopped."""

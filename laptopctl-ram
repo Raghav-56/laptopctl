@@ -222,18 +222,18 @@ def validate_limits(args, current):
 def change(args):
     account = account_named(args.user)
     uid = account.pw_uid
+    old_state = read_state(uid)
+    if args.action == 'set' and old_state:
+        # Ending the boost here would drop to the old caps first, which can
+        # kill a job using more than them, and saving over a live boost
+        # cannot be rolled back cleanly if systemctl fails or times out.
+        until = time.strftime('%H:%M', time.localtime(old_state['expires']))
+        raise RamError(f'{account.pw_name} has a temporary increase until {until}. Let it end, '
+                       f'or run "laptopctl ram restore {account.pw_name}", then save the caps.')
     current = properties(uid)
     values = validate_limits(args, current)
-    old_state = read_state(uid)
     baseline = old_state['baseline'] if old_state else {key: current[key] for key in LIMITS}
     if args.action == 'set':
-        if old_state:
-            # Ending the boost here would drop to the old caps first, which can
-            # kill a job using more than them, and saving over a live boost
-            # cannot be rolled back cleanly if systemctl fails or times out.
-            until = time.strftime('%H:%M', time.localtime(old_state['expires']))
-            raise RamError(f'{account.pw_name} has a temporary increase until {until}. Let it end, '
-                           f'or run "laptopctl ram restore {account.pw_name}", then save the caps.')
         apply(uid, values, runtime=False)
         print(f'Saved caps for {account.pw_name}. They persist after reboot.')
         return
@@ -252,9 +252,6 @@ def change(args):
     except OSError:
         stop_timer_quietly(state)
         raise
-    if old_state:
-        # Its token no longer matches the state, so the old timer would do nothing.
-        stop_timer_quietly(old_state)
     try:
         apply_boost(uid, values)
     except (RamError, OSError):
@@ -266,6 +263,12 @@ def change(args):
         state_file(uid).unlink(missing_ok=True)
         stop_timer_quietly(state)
         raise
+    finally:
+        if old_state:
+            # Its token no longer matches the state, so the old timer would do
+            # nothing. Stop it only now: the new timer is already counting, and
+            # this cleanup should not delay the new caps.
+            stop_timer_quietly(old_state)
     seconds = args.duration
     wait = f'{seconds // 3600}h {seconds % 3600 // 60}m {seconds % 60}s'
     print(f'Temporary caps for {account.pw_name}; previous limits restore in {wait}.'

@@ -601,6 +601,21 @@ esac
         self.assertNotIn('gui on', result.stderr)
         self.assertNotIn('systemctl --user start app-org.kde.krdpserver.service', self.calls())
 
+    def test_rdp_off_stops_active_krdp_when_is_enabled_errors(self):
+        """S45: one KRdp query erroring does not hide a definite "active" from the other."""
+        self.env['LAPTOPCTL_RDP_BACKEND'] = 'auto'
+        self.fake('systemctl', '''case "$*" in
+  "--user show-environment") echo A=b ;;
+  "--user is-enabled app-org.kde.krdpserver.service") echo "Failed to get unit file state for app-org.kde.krdpserver.service: Permission denied" >&2; exit 1 ;;
+  "--user is-active app-org.kde.krdpserver.service") echo active ;;
+  *) exit 0 ;;
+esac
+''')
+        result = self.run_cli('rdp', 'off')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue([c for c in self.calls() if '--user' in c and 'krdpserver' in c and 'stop' in c],
+                        self.calls())
+
     def test_boot_status_and_kde_check_are_bounded(self):
         """S37: boot status and the KDE check before rdp on time out instead of hanging."""
         self.fake('systemctl', '''case "$*" in

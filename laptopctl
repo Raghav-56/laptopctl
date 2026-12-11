@@ -51,12 +51,13 @@ rdp_backend() {
     case "${LAPTOPCTL_RDP_BACKEND:-auto}" in
         krdp|xrdp) printf '%s\n' "$LAPTOPCTL_RDP_BACKEND" ;;
         auto)
-            # Fall back to xrdp only when both KRdp queries gave a definite answer:
-            # a state word such as "disabled" or "not-found", or systemd 249's
-            # (Ubuntu 22.04) missing-unit message for is-enabled, after any log
-            # prefix such as SYSTEMD_LOG_LOCATION's. Anything else,
-            # including "Failed to connect to bus", is a bus error or timeout.
-            local query answer result
+            # KRdp if either query says enabled or active. Fall back to xrdp
+            # only when both gave a definite "no": a state word such as
+            # "disabled" or "not-found", or systemd 249's (Ubuntu 22.04)
+            # missing-unit message for is-enabled, after any log prefix such
+            # as SYSTEMD_LOG_LOCATION's. Anything else, including "Failed to
+            # connect to bus" or "Permission denied", is a bus error or timeout.
+            local query answer result definite=1
             if ! user_manager_reachable; then
                 echo unknown
                 return
@@ -67,15 +68,12 @@ rdp_backend() {
                 if [ "$result" -eq 0 ]; then
                     echo krdp
                     return
-                elif timed_out "$result"; then
-                    echo unknown
-                    return
-                elif ! [[ $answer =~ ^[a-z-]+$ || $answer == *"Failed to get unit file state for app-org.kde.krdpserver.service: No such file or directory" ]]; then
-                    echo unknown
-                    return
+                elif timed_out "$result" ||
+                     ! [[ $answer =~ ^[a-z-]+$ || $answer == *"Failed to get unit file state for app-org.kde.krdpserver.service: No such file or directory" ]]; then
+                    definite=0
                 fi
             done
-            echo xrdp
+            if [ "$definite" -eq 1 ]; then echo xrdp; else echo unknown; fi
             ;;
         *) printf 'Invalid LAPTOPCTL_RDP_BACKEND: use auto, krdp, or xrdp.\n' >&2; return 2 ;;
     esac
