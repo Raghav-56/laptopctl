@@ -178,6 +178,15 @@ def stop_timer_quietly(state):
         pass
 
 
+def caps_are(uid, values):
+    """Whether the account's live caps are values; False if they cannot be read."""
+    try:
+        current = properties(uid)
+    except BaseException:  # a second Ctrl-C here means "unknown", not a crash
+        return False
+    return all(current[key] == str(values[key]) for key in LIMITS)
+
+
 def schedule_retry(uid, token, delay=60):
     command('systemd-run', '--quiet', '--collect',
             f'--unit=laptopctl-ram-{uid}-{token[:8]}-retry-{time.time_ns()}',
@@ -237,9 +246,13 @@ def change(args):
             write_state(uid, {**old_state, 'baseline': {key: str(values[key]) for key in LIMITS}})
             try:
                 apply(uid, values, runtime=False)
-            except BaseException:  # including Ctrl-C: the caps were not saved
-                with contextlib.suppress(OSError):
-                    write_state(uid, old_state)
+            except BaseException:  # including Ctrl-C and a timeout
+                # systemd may have saved the caps before the failure reached us.
+                # set-property also changes the live caps, so they tell: keep the
+                # new baseline only if they changed, else put the old one back.
+                if not caps_are(uid, values):
+                    with contextlib.suppress(OSError):
+                        write_state(uid, old_state)
                 raise
             runtime_override(uid).unlink(missing_ok=True)
             command('systemctl', 'daemon-reload')

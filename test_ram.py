@@ -221,6 +221,24 @@ class RamCommands(unittest.TestCase):
                 self.change('set', 'test-account', '14G')
         self.assertEqual(ram.read_state(61111), state)
 
+    def test_set_interrupted_after_systemd_saved_keeps_the_new_baseline(self):
+        """S43c: if the caps were saved before Ctrl-C or a timeout reached us, the timer restores the saved caps."""
+        for error in (KeyboardInterrupt(), ram.RamError('systemctl did not finish within 120 seconds')):
+            with self.subTest(error=error):
+                self.change('boost', 'test-account', '12G')
+                state = ram.read_state(61111)
+                def saved_then_failed(uid, values, runtime):
+                    self.apply(uid, values, runtime)
+                    raise error
+                with patch.object(ram, 'apply', saved_then_failed):
+                    with self.assertRaises(type(error)):
+                        self.change('set', 'test-account', '14G')
+                left = ram.read_state(61111)
+                self.assertEqual(left['token'], state['token'])
+                self.assertEqual(left['baseline']['MemoryMax'], str(14 * G))
+                ram.restore(61111, state['token'])
+                self.values.update(MemoryHigh=str(6 * G), MemoryMax=str(8 * G))
+
     def test_set_during_a_boost_changes_nothing_if_the_state_cannot_be_written(self):
         """S43: if the new baseline cannot be recorded (ENOSPC), set fails before saving any caps."""
         self.change('boost', 'test-account', '12G')
