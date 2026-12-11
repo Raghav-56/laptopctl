@@ -227,20 +227,27 @@ def change(args):
     old_state = read_state(uid)
     baseline = old_state['baseline'] if old_state else {key: current[key] for key in LIMITS}
     if args.action == 'set':
-        # Go straight from the boost to the new caps. Restoring the baseline first
-        # would briefly lower the cap and could kill a job using more than it.
-        # The persistent drop-ins in /etc/systemd/system.control outrank the
-        # boost's runtime ones of the same name in /run, so only the override
-        # file has to go.
-        apply(uid, values, runtime=False)
-        if old_state:
-            # The saved caps are the new baseline: if a step below fails, the
-            # boost's timer restores them, not the caps they replaced.
+        if not old_state:
+            apply(uid, values, runtime=False)
+        else:
+            # Go straight from the boost to the new caps: restoring the baseline
+            # first would lower the cap and could kill a job using more than it.
+            # The saved caps become the boost's baseline before they are saved,
+            # so if any later step fails the still-armed timer restores them.
             write_state(uid, {**old_state, 'baseline': {key: str(values[key]) for key in LIMITS}})
+            try:
+                apply(uid, values, runtime=False)
+            except (RamError, OSError):
+                with contextlib.suppress(OSError):
+                    write_state(uid, old_state)
+                raise
             runtime_override(uid).unlink(missing_ok=True)
             command('systemctl', 'daemon-reload')
+            # The reload can bring back another drop-in that sorts after the
+            # saved caps; apply them again so they are the live caps, as on a
+            # set without a boost.
+            apply(uid, values, runtime=False)
             state_file(uid).unlink()
-            # Stopped last, so a failure above leaves the expiry timer armed.
             stop_timer_quietly(old_state)
         print(f'Saved caps for {account.pw_name}. They persist after reboot.')
         return

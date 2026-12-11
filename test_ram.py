@@ -196,11 +196,33 @@ class RamCommands(unittest.TestCase):
         self.values['MemoryCurrent'] = str(10 * G)
         self.applied.clear()
         self.change('set', 'test-account', '14G')
-        self.assertEqual(self.applied, [({'MemoryHigh': 14 * G * 9 // 10, 'MemoryMax': 14 * G,
-                                          'MemorySwapMax': 2 * G}, False)])
+        saved = {'MemoryHigh': 14 * G * 9 // 10, 'MemoryMax': 14 * G, 'MemorySwapMax': 2 * G}
+        self.assertEqual(self.applied, [(saved, False), (saved, False)])
         self.assertEqual(self.values['MemoryMax'], str(14 * G))
         self.assertIsNone(ram.read_state(61111))
         self.assertFalse(ram.runtime_override(61111).exists())
+
+    def test_set_during_a_boost_applies_its_caps_again_after_the_reload(self):
+        """S41b: the reload can bring back a site drop-in, so the saved caps are applied again after it."""
+        self.change('boost', 'test-account', '12G')
+        self.calls.clear()
+        _, command, apply = self.logged()
+        with patch.object(ram, 'command', command), patch.object(ram, 'apply', apply):
+            self.change('set', 'test-account', '10G')
+        reload = self.calls.index(('systemctl', 'daemon-reload'))
+        self.assertEqual(self.calls[reload + 1], ('apply', 10 * G, False), self.calls)
+
+    def test_set_during_a_boost_changes_nothing_if_the_state_cannot_be_written(self):
+        """S43: if the new baseline cannot be recorded (ENOSPC), set fails before saving any caps."""
+        self.change('boost', 'test-account', '12G')
+        state = ram.read_state(61111)
+        self.applied.clear()
+        with patch.object(ram, 'write_state', side_effect=OSError(28, 'No space left on device')):
+            with self.assertRaises(OSError):
+                self.change('set', 'test-account', '10G')
+        self.assertEqual(self.applied, [])
+        self.assertEqual(ram.read_state(61111), state)
+        self.assertEqual(self.values['MemoryMax'], str(12 * G))
 
     def test_timer_failure_leaves_baseline_and_no_state(self):
         self.fail_timer = True
