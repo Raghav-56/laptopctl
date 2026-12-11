@@ -128,39 +128,71 @@ class RamCommands(unittest.TestCase):
         self.assertTrue(ram.restore(61111, new['token']))
         self.assertEqual(self.values['MemoryMax'], str(8 * G))
 
+    def logged(self, fail=None):
+        """Patch command and apply to log in one sequence; fail raises at the step it names."""
+        def command(*args):
+            self.calls.append(args)
+            if args[:2] == fail:
+                raise ram.RamError('systemctl did not finish within 120 seconds')
+            return 'loaded' if args[:2] == ('systemctl', 'show') else ''
+        def apply(uid, values, runtime):
+            self.calls.append(('apply', values['MemoryMax'], runtime))
+            if fail == ('apply', runtime):
+                raise ram.RamError('systemctl did not finish within 120 seconds')
+            self.apply(uid, values, runtime)
+        return None, command, apply
+
     def test_failed_manual_restore_keeps_the_timer(self):
-        """S40: if restore or set cannot bring the baseline back, the boost's timer is not stopped."""
-        for action in (('restore',), ('set', '10G')):
-            with self.subTest(action=action[0]):
+        """S40: if restore or set fails at any step, the boost keeps its state and its timer."""
+        for action in ('restore', 'set'):
+            for fail in (('systemctl', 'daemon-reload'), ('apply', True), ('apply', False)):
+                if fail == {'restore': ('apply', False), 'set': ('apply', True)}[action]:
+                    continue  # restore makes only runtime changes, set only persistent ones
+                with self.subTest(action=action, fail=fail):
+                    self.change('boost', 'test-account', '12G')
+                    state = ram.read_state(61111)
+                    self.calls.clear()
+                    _, command, apply = self.logged(fail)
+                    with patch.object(ram, 'command', command), patch.object(ram, 'apply', apply):
+                        with self.assertRaisesRegex(ram.RamError, 'did not finish'):
+                            if action == 'restore':
+                                ram.restore(61111)
+                            else:
+                                self.change('set', 'test-account', '10G')
+                    self.assertEqual(ram.read_state(61111), state)
+                    self.assertFalse([c for c in self.calls if c[:2] == ('systemctl', 'stop')], self.calls)
+                    self.assertTrue(ram.restore(61111, state['token']))
+
+    def test_manual_restore_stops_the_timer_after_restoring(self):
+        """S40b: restore and set stop the boost's timer only after the new caps are applied."""
+        for action in ('restore', 'set'):
+            with self.subTest(action=action):
                 self.change('boost', 'test-account', '12G')
                 state = ram.read_state(61111)
                 self.calls.clear()
-                def command(*args):
-                    self.calls.append(args)
-                    if args[:2] == ('systemctl', 'daemon-reload'):
-                        raise ram.RamError('systemctl did not finish within 120 seconds')
-                    return 'loaded' if args[:2] == ('systemctl', 'show') else ''
-                with patch.object(ram, 'command', command):
-                    with self.assertRaisesRegex(ram.RamError, 'did not finish'):
-                        if action[0] == 'restore':
-                            ram.restore(61111)
-                        else:
-                            self.change(*action[:1], 'test-account', *action[1:])
-                self.assertEqual(ram.read_state(61111), state)
-                self.assertFalse([c for c in self.calls if c[:2] == ('systemctl', 'stop')], self.calls)
-                self.assertTrue(ram.restore(61111, state['token']))
+                _, command, apply = self.logged()
+                with patch.object(ram, 'command', command), patch.object(ram, 'apply', apply):
+                    if action == 'restore':
+                        self.assertTrue(ram.restore(61111))
+                    else:
+                        self.change('set', 'test-account', '10G')
+                stops = [i for i, c in enumerate(self.calls) if c[:2] == ('systemctl', 'stop')]
+                self.assertEqual([self.calls[i][2] for i in stops], [state['timer'] + '.timer', state['timer'] + '.service'])
+                last_apply = max(i for i, c in enumerate(self.calls) if c[0] == 'apply')
+                self.assertGreater(stops[0], last_apply, self.calls)
+                self.assertIsNone(ram.read_state(61111))
 
-    def test_manual_restore_stops_the_timer_after_restoring(self):
-        """S40b: a successful manual restore still stops the boost's timer."""
+    def test_set_during_a_boost_never_drops_to_the_baseline(self):
+        """S41: set while boosted goes straight from the boost to the new caps."""
         self.change('boost', 'test-account', '12G')
-        state = ram.read_state(61111)
-        self.calls.clear()
-        with patch.object(ram, 'command', lambda *args: self.calls.append(args) or ('loaded' if args[1] == 'show' else '')):
-            self.assertTrue(ram.restore(61111))
-        stopped = [c[2] for c in self.calls if c[:2] == ('systemctl', 'stop')]
-        self.assertEqual(stopped, [state['timer'] + '.timer', state['timer'] + '.service'])
-        self.assertLess(self.calls.index(('systemctl', 'daemon-reload')),
-                        self.calls.index(('systemctl', 'stop', state['timer'] + '.timer')))
+        self.values['MemoryCurrent'] = str(10 * G)
+        self.applied.clear()
+        self.change('set', 'test-account', '14G')
+        self.assertEqual(self.applied, [({'MemoryHigh': 14 * G * 9 // 10, 'MemoryMax': 14 * G,
+                                          'MemorySwapMax': 2 * G}, False)])
+        self.assertEqual(self.values['MemoryMax'], str(14 * G))
+        self.assertIsNone(ram.read_state(61111))
+        self.assertFalse(ram.runtime_override(61111).exists())
 
     def test_timer_failure_leaves_baseline_and_no_state(self):
         self.fail_timer = True

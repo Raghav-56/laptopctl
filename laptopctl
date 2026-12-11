@@ -119,8 +119,12 @@ rdp_change() {
             if timed_out "$kde"; then
                 printf 'The user service manager did not answer in time, so it is unknown whether KDE is running.\n' >&2
                 return 1
-            elif [ "$kde" -ne 0 ]; then
+            elif [ "$kde" -eq 3 ] || [ "$kde" -eq 4 ]; then
+                # is-active exits 3 for an inactive unit and 4 for a missing one.
                 printf 'KDE is not running. Start it with laptopctl gui on first.\n' >&2
+                return 1
+            elif [ "$kde" -ne 0 ]; then
+                printf 'Cannot tell whether KDE is running: the user service manager failed (exit %s).\n' "$kde" >&2
                 return 1
             fi
         fi

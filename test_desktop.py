@@ -28,7 +28,7 @@ if args[:2] == ['--user', 'is-enabled']:
     print('enabled' if enabled else 'disabled')
     sys.exit(0 if enabled else 1)
 if args[:3] == ['--user', 'is-active', '--quiet']:
-    sys.exit(0 if os.environ.get('KDE_RUNNING') == '1' else 1)
+    sys.exit(0 if os.environ.get('KDE_RUNNING') == '1' else 3)
 if args[:2] == ['--user', 'is-active']:
     running = os.environ.get('KRDP_RUNNING') == '1'
     print('active' if running else 'inactive')

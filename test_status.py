@@ -587,6 +587,20 @@ esac
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('sudo systemctl stop xrdp xrdp-sesman', self.calls())
 
+    def test_kde_check_bus_error_is_not_kde_stopped(self):
+        """S42: a bus error from the KDE check is reported as such, and KRdp is not started."""
+        self.env['LAPTOPCTL_RDP_BACKEND'] = 'krdp'
+        self.fake('systemctl', '''case "$*" in
+  "--user is-active --quiet plasma-core.target") echo "Failed to connect to bus: No medium found" >&2; exit 1 ;;
+  *) exit 0 ;;
+esac
+''')
+        result = self.run_cli('rdp', 'on')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('Cannot tell whether KDE is running', result.stderr)
+        self.assertNotIn('gui on', result.stderr)
+        self.assertNotIn('systemctl --user start app-org.kde.krdpserver.service', self.calls())
+
     def test_boot_status_and_kde_check_are_bounded(self):
         """S37: boot status and the KDE check before rdp on time out instead of hanging."""
         self.fake('systemctl', '''case "$*" in

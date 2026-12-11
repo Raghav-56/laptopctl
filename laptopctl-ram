@@ -227,9 +227,18 @@ def change(args):
     old_state = read_state(uid)
     baseline = old_state['baseline'] if old_state else {key: current[key] for key in LIMITS}
     if args.action == 'set':
-        if old_state:
-            restore(uid)
+        # Go straight from the boost to the new caps. Restoring the baseline first
+        # would briefly lower the cap and could kill a job using more than it.
+        # The persistent drop-ins in /etc/systemd/system.control outrank the
+        # boost's runtime ones of the same name in /run, so only the override
+        # file has to go.
         apply(uid, values, runtime=False)
+        if old_state:
+            runtime_override(uid).unlink(missing_ok=True)
+            command('systemctl', 'daemon-reload')
+            state_file(uid).unlink()
+            # Stopped last, so a failure above leaves the expiry timer armed.
+            stop_timer_quietly(old_state)
         print(f'Saved caps for {account.pw_name}. They persist after reboot.')
         return
     token = uuid.uuid4().hex

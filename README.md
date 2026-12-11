@@ -131,7 +131,7 @@ End the increase early:
 laptopctl ram restore USER
 ```
 
-Saving permanent caps with `ram set` also ends any active boost for that account. The tool rejects caps below current memory use unless you pass `--force`, because lowering a hard cap can terminate processes. Check usage before restoring a lower limit, including before a timed increase expires.
+Saving permanent caps with `ram set` also ends any active boost for that account, going straight from the boost to the new caps. The tool rejects caps below current memory use unless you pass `--force`, because lowering a hard cap can terminate processes. Check usage before restoring a lower limit, including before a timed increase expires.
 
 Changes require `sudo`; status does not. Timers and temporary state are kept under systemd and `/run/laptopctl-ram`. Existing caps do not change when you install the extension.
 
