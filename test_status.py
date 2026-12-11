@@ -616,6 +616,21 @@ esac
         self.assertTrue([c for c in self.calls() if '--user' in c and 'krdpserver' in c and 'stop' in c],
                         self.calls())
 
+    def test_rdp_off_stops_active_krdp_after_a_slow_manager_check(self):
+        """S46: a user manager that is slow once but then reports KRdp active still gets KRdp stopped."""
+        self.env['LAPTOPCTL_RDP_BACKEND'] = 'auto'
+        self.fake('systemctl', '''case "$*" in
+  "--user show-environment") exec sleep 30 ;;
+  "--user is-enabled app-org.kde.krdpserver.service") echo disabled; exit 1 ;;
+  "--user is-active app-org.kde.krdpserver.service") echo active ;;
+  *) exit 0 ;;
+esac
+''')
+        result = self.run_cli('rdp', 'off')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue([c for c in self.calls() if '--user' in c and 'krdpserver' in c and 'stop' in c],
+                        self.calls())
+
     def test_boot_status_and_kde_check_are_bounded(self):
         """S37: boot status and the KDE check before rdp on time out instead of hanging."""
         self.fake('systemctl', '''case "$*" in

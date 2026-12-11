@@ -124,18 +124,17 @@ class RamCommands(unittest.TestCase):
         self.assertTrue(ram.restore(61111, old['token']))
         self.assertEqual(self.values['MemoryMax'], str(8 * G))
 
-    def test_renewal_stops_the_old_timer_after_the_new_caps(self):
-        """S44: renewal applies the new caps before stopping the old timer, so its cleanup does not delay them."""
+    def test_renewal_leaves_the_old_timer_to_expire_harmlessly(self):
+        """S44: renewal does not wait on the old timer, and when it fires it leaves the new boost alone."""
         self.change('boost', 'test-account', '12G')
         old = ram.read_state(61111)
         self.calls.clear()
-        _, command, apply = self.logged()
-        with patch.object(ram, 'command', command), patch.object(ram, 'apply', apply):
-            self.change('boost', 'test-account', '14G')
-        touched = [i for i, c in enumerate(self.calls) if any(old['timer'] in str(arg) for arg in c)]
-        applied = [i for i, c in enumerate(self.calls) if c == ('apply', 14 * G, True)]
-        self.assertTrue(touched and applied, self.calls)
-        self.assertGreater(min(touched), max(applied), self.calls)
+        self.change('boost', 'test-account', '14G')
+        self.assertFalse([c for c in self.calls if any(old['timer'] in str(arg) for arg in c)], self.calls)
+        new = ram.read_state(61111)
+        self.assertFalse(ram.restore(61111, old['token']))
+        self.assertEqual(ram.read_state(61111), new)
+        self.assertEqual(self.values['MemoryMax'], str(14 * G))
 
     def test_failed_boost_cleanup_keeps_new_timer(self):
         """S39: if applying a boost and then its cleanup fail, the new timer is not stopped."""

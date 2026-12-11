@@ -37,10 +37,6 @@ svc_state() {
     printf '%s\n' "${state:-unknown}"
 }
 
-user_manager_reachable() {
-    probe systemctl --user show-environment >/dev/null 2>&1
-}
-
 default_target() {
     local target
     target=$(probe systemctl get-default 2>/dev/null)
@@ -57,11 +53,9 @@ rdp_backend() {
             # missing-unit message for is-enabled, after any log prefix such
             # as SYSTEMD_LOG_LOCATION's. Anything else, including "Failed to
             # connect to bus" or "Permission denied", is a bus error or timeout.
+            # A user manager that cannot be reached gives bus errors here, so
+            # it reads as unknown without a separate check.
             local query answer result definite=1
-            if ! user_manager_reachable; then
-                echo unknown
-                return
-            fi
             for query in is-enabled is-active; do
                 answer=$(probe systemctl --user "$query" app-org.kde.krdpserver.service 2>&1)
                 result=$?
@@ -80,7 +74,7 @@ rdp_backend() {
 }
 
 no_user_manager() {
-    printf 'The user service manager did not answer, so KRdp state is unknown.\n' >&2
+    printf 'KRdp state is unknown: the user service manager did not give a clear answer.\n' >&2
     printf 'Run this from the desktop account'"'"'s login session, or set LAPTOPCTL_RDP_BACKEND=xrdp to use xrdp.\n' >&2
 }
 
@@ -98,7 +92,7 @@ rdp_summary() {
         state=$(probe systemctl --user is-active app-org.kde.krdpserver.service 2>/dev/null)
         printf 'KRdp (user)=%s\n' "${state:-unknown}"
     elif [ "$backend" = unknown ]; then
-        printf 'KRdp (user)=unknown (no user service manager), xrdp=%s, sesman=%s\n' "$(svc_state xrdp)" "$(svc_state xrdp-sesman)"
+        printf 'KRdp (user)=unknown, xrdp=%s, sesman=%s\n' "$(svc_state xrdp)" "$(svc_state xrdp-sesman)"
     else
         printf 'xrdp=%s, sesman=%s\n' "$(svc_state xrdp)" "$(svc_state xrdp-sesman)"
     fi

@@ -242,7 +242,9 @@ def change(args):
              'timer': f'laptopctl-ram-{uid}-{token[:8]}', 'baseline': baseline,
              'expires': time.time() + args.duration, 'boost': values}
     # Register the new timer before touching the old boost: if registration
-    # fails, the old state and its timer are still in place.
+    # fails, the old state and its timer are still in place. The old timer is
+    # left to fire: its token no longer matches the state, so it does nothing,
+    # and stopping it here would hold the lock its replacement needs.
     command('systemd-run', '--quiet', '--collect', f'--unit={state["timer"]}',
             f'--on-active={args.duration}s', '--timer-property=AccuracySec=1s',
             '--timer-property=RemainAfterElapse=no', str(INSTALL_PATH),
@@ -263,12 +265,6 @@ def change(args):
         state_file(uid).unlink(missing_ok=True)
         stop_timer_quietly(state)
         raise
-    finally:
-        if old_state:
-            # Its token no longer matches the state, so the old timer would do
-            # nothing. Stop it only now: the new timer is already counting, and
-            # this cleanup should not delay the new caps.
-            stop_timer_quietly(old_state)
     seconds = args.duration
     wait = f'{seconds // 3600}h {seconds % 3600 // 60}m {seconds % 60}s'
     print(f'Temporary caps for {account.pw_name}; previous limits restore in {wait}.'
