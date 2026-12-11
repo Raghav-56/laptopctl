@@ -53,7 +53,8 @@ rdp_backend() {
         auto)
             # Fall back to xrdp only when both KRdp queries gave a definite answer:
             # a state word such as "disabled" or "not-found", or systemd 249's
-            # (Ubuntu 22.04) missing-unit message for is-enabled. Anything else,
+            # (Ubuntu 22.04) missing-unit message for is-enabled, after any log
+            # prefix such as SYSTEMD_LOG_LOCATION's. Anything else,
             # including "Failed to connect to bus", is a bus error or timeout.
             local query answer result
             if ! user_manager_reachable; then
@@ -69,7 +70,7 @@ rdp_backend() {
                 elif timed_out "$result"; then
                     echo unknown
                     return
-                elif ! [[ $answer =~ ^[a-z-]+$ || $answer == "Failed to get unit file state for app-org.kde.krdpserver.service: No such file or directory" ]]; then
+                elif ! [[ $answer =~ ^[a-z-]+$ || $answer == *"Failed to get unit file state for app-org.kde.krdpserver.service: No such file or directory" ]]; then
                     echo unknown
                     return
                 fi
@@ -112,9 +113,16 @@ rdp_change() {
         no_user_manager
         return 1
     elif [ "$backend" = krdp ]; then
-        if [ "$1" = start ] && ! probe systemctl --user is-active --quiet plasma-core.target; then
-            printf 'KDE is not running. Start it with laptopctl gui on first.\n' >&2
-            return 1
+        if [ "$1" = start ]; then
+            probe systemctl --user is-active --quiet plasma-core.target
+            local kde=$?
+            if timed_out "$kde"; then
+                printf 'The user service manager did not answer in time, so it is unknown whether KDE is running.\n' >&2
+                return 1
+            elif [ "$kde" -ne 0 ]; then
+                printf 'KDE is not running. Start it with laptopctl gui on first.\n' >&2
+                return 1
+            fi
         fi
         systemctl --user "$1" app-org.kde.krdpserver.service
     elif [ "$1" = start ]; then

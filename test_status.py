@@ -574,6 +574,19 @@ esac
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('sudo systemctl stop xrdp xrdp-sesman', self.calls())
 
+    def test_xrdp_fallback_with_a_log_location_prefix(self):
+        """S36b: SYSTEMD_LOG_LOCATION prefixes the systemd 249 message; it is still a missing unit."""
+        self.fake('systemctl', '''case "$*" in
+  "--user show-environment") echo A=b ;;
+  "--user is-enabled"*) echo "src/systemctl/systemctl-is-enabled.c:114: Failed to get unit file state for app-org.kde.krdpserver.service: No such file or directory" >&2; exit 1 ;;
+  "--user is-active"*) echo inactive; exit 3 ;;
+  *) exit 0 ;;
+esac
+''')
+        result = self.run_cli('rdp', 'off')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('sudo systemctl stop xrdp xrdp-sesman', self.calls())
+
     def test_boot_status_and_kde_check_are_bounded(self):
         """S37: boot status and the KDE check before rdp on time out instead of hanging."""
         self.fake('systemctl', '''case "$*" in
@@ -589,6 +602,7 @@ esac
                 self.assertLess(self.elapsed, 10)
                 self.assertNotEqual(result.returncode, 0)
         self.assertNotIn('systemctl --user start app-org.kde.krdpserver.service', self.calls())
+        self.assertIn('did not answer in time', result.stderr)
 
 
 if __name__ == '__main__':

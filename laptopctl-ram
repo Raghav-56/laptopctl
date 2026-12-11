@@ -190,12 +190,14 @@ def restore(uid, token=None):
     state = read_state(uid)
     if state is None or token is not None and state['token'] != token:
         return False
-    if token is None:
-        stop_timer(state)
     runtime_override(uid).unlink(missing_ok=True)
     command('systemctl', 'daemon-reload')
     apply(uid, state['baseline'], runtime=True)
     state_file(uid).unlink()
+    if token is None:
+        # Stop the timer only once the baseline is back: if restoring fails, the
+        # timer still restores at expiry. Left running, it finds no state and does nothing.
+        stop_timer_quietly(state)
     return True
 
 
