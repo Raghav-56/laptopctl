@@ -9,14 +9,25 @@ import subprocess
 import sys
 
 
+COMMAND_TIMEOUT = 120
+
+
 class StorageError(Exception):
     pass
+
+
+def account(name):
+    try:
+        return pwd.getpwnam(name)
+    except KeyError:
+        raise StorageError(f'unknown account: {name}') from None
 
 
 def report():
     result = subprocess.run(
         ['repquota', '-u', '-v', '-n', '-p', '-O', 'csv', '/'],
         text=True, capture_output=True, check=True, env={**os.environ, 'LC_ALL': 'C'},
+        timeout=COMMAND_TIMEOUT,
     )
     lines = result.stdout.splitlines()
     for index, line in enumerate(lines):
@@ -52,7 +63,7 @@ def main():
     args = parser.parse_args()
     if os.geteuid() != 0:
         os.execvp('sudo', ['sudo', '--', '/usr/local/libexec/laptopctl-storage', *sys.argv[1:]])
-    users = [pwd.getpwnam(args.user)] if getattr(args, 'user', None) else [u for u in pwd.getpwall() if 1000 <= u.pw_uid < 60000]
+    users = [account(args.user)] if getattr(args, 'user', None) else [u for u in pwd.getpwall() if 1000 <= u.pw_uid < 60000]
     quotas = report()
     for user in users:
         if user.pw_uid == 0:
@@ -70,16 +81,25 @@ def main():
             if hard and hard < data['used']:
                 raise StorageError(f"{user.pw_name} already uses {data['used'] / 1024**2:.2f} GiB; refusing a lower limit")
             subprocess.run(['setquota', '-u', str(user.pw_uid), '0', str(hard),
-                            str(data['isoft']), str(data['ihard']), '/'], check=True)
+                            str(data['isoft']), str(data['ihard']), '/'], check=True,
+                           timeout=COMMAND_TIMEOUT)
             data = report().get(user.pw_uid, {'used': 0, 'hard': 0})
         limit = f"{data['hard'] / 1024**2:.2f} GiB" if data['hard'] else 'unlimited'
         print(f"{user.pw_name:16} {data['used'] / 1024**2:9.2f} GiB used   limit {limit}")
 
 
-if __name__ == '__main__':
+def run():
     try:
         main()
+    except subprocess.TimeoutExpired as error:
+        print(f'laptopctl storage: {error.cmd[0]} did not finish within {error.timeout:g} seconds', file=sys.stderr)
+        return 1
     except (OSError, KeyError, StorageError, subprocess.CalledProcessError) as error:
         detail = error.stderr.strip() if isinstance(error, subprocess.CalledProcessError) and error.stderr else str(error)
         print(f'laptopctl storage: {detail}', file=sys.stderr)
-        sys.exit(1)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(run())

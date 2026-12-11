@@ -19,6 +19,7 @@ import uuid
 INSTALL_PATH = Path('/usr/local/libexec/laptopctl-ram')
 STATE_DIR = Path('/run/laptopctl-ram')
 LIMITS = ('MemoryHigh', 'MemoryMax', 'MemorySwapMax')
+COMMAND_TIMEOUT = 120
 
 
 class RamError(Exception):
@@ -26,7 +27,11 @@ class RamError(Exception):
 
 
 def command(*args):
-    result = subprocess.run(args, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        result = subprocess.run(args, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                timeout=COMMAND_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise RamError(f'{args[0]} did not finish within {COMMAND_TIMEOUT} seconds') from None
     if result.returncode:
         raise RamError(result.stderr.strip() or f'{args[0]} exited with status {result.returncode}')
     return result.stdout.strip()
@@ -35,8 +40,13 @@ def command(*args):
 def memory_info():
     values = {}
     for line in Path('/proc/meminfo').read_text().splitlines():
-        key, value = line.split(':', 1)
-        values[key] = int(value.split()[0]) * 1024
+        key, _, value = line.partition(':')
+        fields = value.split()
+        if fields and fields[0].isdigit():
+            values[key.strip()] = int(fields[0]) * (1024 if fields[1:] == ['kB'] else 1)
+    missing = [key for key in ('MemTotal', 'MemAvailable', 'SwapTotal', 'SwapFree') if key not in values]
+    if missing:
+        raise RamError(f'cannot read {", ".join(missing)} from /proc/meminfo')
     return values
 
 
@@ -91,6 +101,10 @@ def properties(uid):
     values = dict(line.split('=', 1) for line in text.splitlines() if '=' in line)
     if not all(key in values for key in LIMITS):
         raise RamError(f'cannot read memory controls for {slice_name(uid)}')
+    for key, value in values.items():
+        allowed = ('infinity',) if key in LIMITS else ('[not set]',)
+        if not value.isdigit() and value not in allowed:
+            raise RamError(f'unexpected {key} value for {slice_name(uid)}: {value!r}')
     return values
 
 
@@ -157,16 +171,33 @@ def stop_timer(state):
             command('systemctl', 'stop', unit)
 
 
+def stop_timer_quietly(state):
+    try:
+        stop_timer(state)
+    except (RamError, OSError):
+        pass
+
+
+def schedule_retry(uid, token, delay=60):
+    command('systemd-run', '--quiet', '--collect',
+            f'--unit=laptopctl-ram-{uid}-{token[:8]}-retry-{time.time_ns()}',
+            f'--on-active={delay}s', '--timer-property=AccuracySec=1s',
+            '--timer-property=RemainAfterElapse=no', str(INSTALL_PATH),
+            '_expire', str(uid), token)
+
+
 def restore(uid, token=None):
     state = read_state(uid)
     if state is None or token is not None and state['token'] != token:
         return False
-    if token is None:
-        stop_timer(state)
     runtime_override(uid).unlink(missing_ok=True)
     command('systemctl', 'daemon-reload')
     apply(uid, state['baseline'], runtime=True)
     state_file(uid).unlink()
+    if token is None:
+        # Stop the timer only once the baseline is back: if restoring fails, the
+        # timer still restores at expiry. Left running, it finds no state and does nothing.
+        stop_timer_quietly(state)
     return True
 
 
@@ -191,35 +222,48 @@ def validate_limits(args, current):
 def change(args):
     account = account_named(args.user)
     uid = account.pw_uid
+    old_state = read_state(uid)
+    if args.action == 'set' and old_state:
+        # Ending the boost here would drop to the old caps first, which can
+        # kill a job using more than them, and saving over a live boost
+        # cannot be rolled back cleanly if systemctl fails or times out.
+        until = time.strftime('%H:%M', time.localtime(old_state['expires']))
+        raise RamError(f'{account.pw_name} has a temporary increase until {until}. Let it end, '
+                       f'or run "laptopctl ram restore {account.pw_name}", then save the caps.')
     current = properties(uid)
     values = validate_limits(args, current)
-    old_state = read_state(uid)
     baseline = old_state['baseline'] if old_state else {key: current[key] for key in LIMITS}
     if args.action == 'set':
-        if old_state:
-            restore(uid)
         apply(uid, values, runtime=False)
         print(f'Saved caps for {account.pw_name}. They persist after reboot.')
         return
-    if old_state:
-        stop_timer(old_state)
     token = uuid.uuid4().hex
     state = {'user': account.pw_name, 'uid': uid, 'token': token,
              'timer': f'laptopctl-ram-{uid}-{token[:8]}', 'baseline': baseline,
              'expires': time.time() + args.duration, 'boost': values}
-    write_state(uid, state)
+    # Register the new timer before touching the old boost: if registration
+    # fails, the old state and its timer are still in place. The old timer is
+    # left to fire: its token no longer matches the state, so it does nothing,
+    # and stopping it here would hold the lock its replacement needs.
+    command('systemd-run', '--quiet', '--collect', f'--unit={state["timer"]}',
+            f'--on-active={args.duration}s', '--timer-property=AccuracySec=1s',
+            '--timer-property=RemainAfterElapse=no', str(INSTALL_PATH),
+            '_expire', str(uid), token)
     try:
-        command('systemd-run', '--quiet', '--collect', f'--unit={state["timer"]}',
-                f'--on-active={args.duration}s', '--timer-property=AccuracySec=1s',
-                '--timer-property=RemainAfterElapse=no', str(INSTALL_PATH),
-                '_expire', str(uid), token)
+        write_state(uid, state)
+    except OSError:
+        stop_timer_quietly(state)
+        raise
+    try:
         apply_boost(uid, values)
     except (RamError, OSError):
-        stop_timer(state)
+        # The new timer stays until the baseline is back, so a cleanup that
+        # fails here is still undone when the timer fires.
         runtime_override(uid).unlink(missing_ok=True)
         command('systemctl', 'daemon-reload')
         apply(uid, baseline, runtime=True)
         state_file(uid).unlink(missing_ok=True)
+        stop_timer_quietly(state)
         raise
     seconds = args.duration
     wait = f'{seconds // 3600}h {seconds % 3600 // 60}m {seconds % 60}s'
@@ -271,7 +315,21 @@ def main(argv=None):
             if os.geteuid() != 0 or len(argv) != 3 or not argv[1].isdigit() or not re.fullmatch('[0-9a-f]{32}', argv[2]):
                 raise RamError('invalid expiration request')
             with locked():
-                restore(int(argv[1]), argv[2])
+                try:
+                    restore(int(argv[1]), argv[2])
+                except (RamError, OSError) as error:
+                    # The one-shot timer will not fire again; try again soon.
+                    try:
+                        schedule_retry(int(argv[1]), argv[2])
+                    except (RamError, OSError) as retry_error:
+                        try:
+                            name = pwd.getpwuid(int(argv[1])).pw_name
+                        except KeyError:
+                            name = 'USER'
+                        raise RamError(f'restoring caps for uid {argv[1]} failed ({error}) and no retry could be '
+                                       f'scheduled ({retry_error}); the temporary caps stay in place until '
+                                       f'"laptopctl ram restore {name}" runs or the machine reboots') from None
+                    raise
             return 0
         args = parser().parse_args(argv)
         if args.action in (None, 'status', 'show'):

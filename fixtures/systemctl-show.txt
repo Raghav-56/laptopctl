@@ -1,0 +1,5 @@
+MemoryCurrent=1073741824
+MemorySwapCurrent=[not set]
+MemoryHigh=6442450944
+MemoryMax=infinity
+MemorySwapMax=infinity

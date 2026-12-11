@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Run every offline check. CI runs this file; nothing here touches the host.
+set -euo pipefail
+cd "$(dirname "$0")"
+
+for script in laptopctl check shell/bashrc.bash; do bash -n "$script"; done
+sh -n shell/path.sh
+python3 -c 'import ast, sys
+for name in sys.argv[1:]:
+    with open(name) as source:
+        ast.parse(source.read(), name)' laptopctl-ram laptopctl-storage
+
+if command -v shellcheck >/dev/null 2>&1; then
+    shellcheck -S warning laptopctl check shell/bashrc.bash
+    shellcheck -S warning -s sh shell/path.sh
+else
+    echo "shellcheck not found; skipping lint" >&2
+fi
+
+python3 -B -m unittest -v test_*.py
