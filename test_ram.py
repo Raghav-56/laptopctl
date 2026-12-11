@@ -1,9 +1,14 @@
 import importlib.machinery
 import importlib.util
+import io
+import os
+import pathlib
 from pathlib import Path
+import subprocess
 import tempfile
 import types
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
 
@@ -12,6 +17,7 @@ spec = importlib.util.spec_from_loader(loader.name, loader)
 ram = importlib.util.module_from_spec(spec)
 loader.exec_module(ram)
 G = 1024 ** 3
+FIXTURES = Path(__file__).with_name('fixtures')
 
 
 class RamCommands(unittest.TestCase):
@@ -126,6 +132,140 @@ class RamCommands(unittest.TestCase):
         for value in ['0s', '-2h', '2h;id']:
             with self.assertRaises(Exception):
                 ram.duration(value)
+
+
+class RamParsing(unittest.TestCase):
+    def fixture(self, name):
+        return (FIXTURES / name).read_text()
+
+    def properties(self, text):
+        with patch.object(ram, 'command', return_value=text):
+            return ram.properties(1000)
+
+    def test_properties_parses_digits_infinity_and_not_set(self):
+        """S15a: valid systemctl show output parses into a dict."""
+        values = self.properties(self.fixture('systemctl-show.txt'))
+        self.assertEqual(values, {'MemoryCurrent': '1073741824', 'MemorySwapCurrent': '[not set]',
+                                  'MemoryHigh': '6442450944', 'MemoryMax': 'infinity',
+                                  'MemorySwapMax': 'infinity'})
+
+    def test_properties_missing_limit(self):
+        """S15b: missing MemoryMax is a RamError."""
+        text = 'MemoryHigh=1\nMemorySwapMax=2\n'
+        with self.assertRaisesRegex(ram.RamError, 'cannot read memory controls'):
+            self.properties(text)
+
+    def test_properties_garbage_value(self):
+        """S15c: a non-numeric limit value is a RamError."""
+        text = 'MemoryHigh=1\nMemoryMax=lots\nMemorySwapMax=2\n'
+        with self.assertRaisesRegex(ram.RamError, 'unexpected MemoryMax'):
+            self.properties(text)
+
+    def test_properties_ignores_lines_without_equals(self):
+        """S15d: lines without '=' are ignored."""
+        text = 'noise line\nMemoryHigh=1\n\nMemoryMax=2\nMemorySwapMax=3\nmore noise\n'
+        self.assertEqual(self.properties(text), {'MemoryHigh': '1', 'MemoryMax': '2', 'MemorySwapMax': '3'})
+
+    def test_command_timeout(self):
+        """S16a: subprocess timeout becomes a RamError saying it did not finish."""
+        with patch.object(ram.subprocess, 'run', side_effect=subprocess.TimeoutExpired(['systemd-run'], 120)):
+            with self.assertRaisesRegex(ram.RamError, 'systemd-run did not finish within 120 seconds'):
+                ram.command('systemd-run', 'x')
+
+    def test_boost_timer_timeout_restores_baseline(self):
+        """S16b: a systemd-run timeout during boost restores the baseline and leaves no state."""
+        harness = RamCommands('test_timer_failure_leaves_baseline_and_no_state')
+        harness.setUp()
+        try:
+            def command(*args):
+                harness.calls.append(args)
+                if args[0] == 'systemd-run':
+                    raise ram.RamError('systemd-run did not finish within 120 seconds')
+                return 'not-found' if args[:2] == ('systemctl', 'show') else ''
+            with patch.object(ram, 'command', command):
+                with self.assertRaisesRegex(ram.RamError, 'did not finish'):
+                    harness.change('boost', 'test-account', '12G')
+            self.assertEqual(harness.values['MemoryMax'], str(8 * G))
+            self.assertIsNone(ram.read_state(61111))
+            self.assertFalse(ram.runtime_override(61111).exists())
+        finally:
+            harness.doCleanups()
+
+    def meminfo(self, text):
+        real = pathlib.Path.read_text
+
+        def read_text(path, *args, **kwargs):
+            if str(path) == '/proc/meminfo':
+                return text
+            return real(path, *args, **kwargs)
+        return patch.object(pathlib.Path, 'read_text', read_text)
+
+    def test_memory_info_parses_units_and_ignores_junk(self):
+        """S17a: kB values scale to bytes, unitless stays raw, blank and colonless lines are ignored."""
+        with self.meminfo(self.fixture('meminfo.txt')):
+            info = ram.memory_info()
+        self.assertEqual(info['MemTotal'], 16384000 * 1024)
+        self.assertEqual(info['MemAvailable'], 8192000 * 1024)
+        self.assertEqual(info['SwapFree'], 3072000 * 1024)
+        self.assertEqual(info['HugePages_Total'], 0)
+        self.assertNotIn('this line has no colon', info)
+        self.assertEqual(set(info), {'MemTotal', 'MemFree', 'MemAvailable', 'SwapTotal', 'SwapFree', 'HugePages_Total'})
+
+    def test_memory_info_missing_field(self):
+        """S17b: a meminfo without MemAvailable is a RamError naming it."""
+        text = ''.join(line for line in self.fixture('meminfo.txt').splitlines(True) if 'MemAvailable' not in line)
+        with self.meminfo(text), self.assertRaisesRegex(ram.RamError, 'MemAvailable'):
+            ram.memory_info()
+
+    def run_command(self, returncode, stderr):
+        result = subprocess.CompletedProcess(['systemctl'], returncode, '', stderr)
+        with patch.object(ram.subprocess, 'run', return_value=result):
+            return ram.command('systemctl', 'show')
+
+    def test_command_nonzero_without_stderr(self):
+        """S19a: nonzero exit with empty stderr reports the status."""
+        with self.assertRaisesRegex(ram.RamError, 'systemctl exited with status 3'):
+            self.run_command(3, '  \n')
+
+    def test_command_nonzero_with_stderr(self):
+        """S19b: nonzero exit with stderr reports the stripped stderr."""
+        with self.assertRaises(ram.RamError) as caught:
+            self.run_command(1, '  Access denied\n')
+        self.assertEqual(str(caught.exception), 'Access denied')
+
+    def main(self, argv, euid=1000):
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(ram.os, 'geteuid', return_value=euid), \
+             patch.object(ram, 'account_named', lambda _: types.SimpleNamespace(pw_uid=61111, pw_name='x')), \
+             patch.object(ram.os, 'execvp', side_effect=AssertionError('execvp must not run')), \
+             redirect_stdout(out), redirect_stderr(err):
+            code = ram.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_main_change_requires_installed_helper(self):
+        """S18a: a non-root change from an uninstalled copy asks to install the helper."""
+        code, _, err = self.main(['set', 'x', '8G'])
+        self.assertEqual(code, 1)
+        self.assertIn('install the RAM helper', err)
+
+    def test_main_rejects_bad_expire_requests(self):
+        """S18b: _expire with bad arguments (non-root or malformed) is invalid."""
+        for argv, euid in ((['_expire', 'x', 'y'], 1000), (['_expire', 'x', 'y'], 0),
+                           (['_expire', '5', 'abc'], 0), (['_expire'], 0)):
+            with self.subTest(argv=argv, euid=euid):
+                code, _, err = self.main(argv, euid)
+                self.assertEqual(code, 1)
+                self.assertIn('invalid expiration request', err)
+
+    def test_main_status_reports_error_without_traceback(self):
+        """S18c: status with unreadable memory info prints Error: and returns 1."""
+        err = io.StringIO()
+        with patch.object(ram, 'memory_info', side_effect=ram.RamError('cannot read MemAvailable from /proc/meminfo')), \
+             redirect_stderr(err):
+            code = ram.main(['status'])
+        self.assertEqual(code, 1)
+        self.assertTrue(err.getvalue().startswith('Error: cannot read MemAvailable'))
+        self.assertNotIn('Traceback', err.getvalue())
 
 
 if __name__ == '__main__':

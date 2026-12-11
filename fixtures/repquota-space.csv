@@ -1,0 +1,2 @@
+User,SpaceStatus,FileStatus,SpaceUsed,SpaceSoftLimit,SpaceHardLimit,SpaceGrace,FileUsed,FileSoftLimit,FileHardLimit,FileGrace
+#1234,-,-,1048576,0,2097152,0,42,100,200,0

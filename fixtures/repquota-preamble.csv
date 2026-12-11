@@ -1,0 +1,7 @@
+*** Report for user quotas on device /dev/sda1
+Block grace time: 7days; Inode grace time: 7days
+User,BlockStatus,FileStatus,BlockUsed,BlockSoftLimit,BlockHardLimit,BlockGrace,FileUsed,FileSoftLimit,FileHardLimit,FileGrace
+#1234,-,-,1048576,0,2097152,0,42,100,200,0
+#1235,-,-,512,0,1024,0,7,0,0,0
+
+
