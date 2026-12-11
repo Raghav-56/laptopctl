@@ -171,6 +171,14 @@ def stop_timer(state):
             command('systemctl', 'stop', unit)
 
 
+def schedule_retry(uid, token, delay=60):
+    command('systemd-run', '--quiet', '--collect',
+            f'--unit=laptopctl-ram-{uid}-{token[:8]}-retry-{time.time_ns()}',
+            f'--on-active={delay}s', '--timer-property=AccuracySec=1s',
+            '--timer-property=RemainAfterElapse=no', str(INSTALL_PATH),
+            '_expire', str(uid), token)
+
+
 def restore(uid, token=None):
     state = read_state(uid)
     if state is None or token is not None and state['token'] != token:
@@ -285,7 +293,12 @@ def main(argv=None):
             if os.geteuid() != 0 or len(argv) != 3 or not argv[1].isdigit() or not re.fullmatch('[0-9a-f]{32}', argv[2]):
                 raise RamError('invalid expiration request')
             with locked():
-                restore(int(argv[1]), argv[2])
+                try:
+                    restore(int(argv[1]), argv[2])
+                except (RamError, OSError):
+                    # The one-shot timer will not fire again; try again soon.
+                    schedule_retry(int(argv[1]), argv[2])
+                    raise
             return 0
         args = parser().parse_args(argv)
         if args.action in (None, 'status', 'show'):

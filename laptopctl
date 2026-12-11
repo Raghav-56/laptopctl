@@ -51,21 +51,31 @@ rdp_backend() {
     case "${LAPTOPCTL_RDP_BACKEND:-auto}" in
         krdp|xrdp) printf '%s\n' "$LAPTOPCTL_RDP_BACKEND" ;;
         auto)
+            # Fall back to xrdp only when both KRdp queries gave a definite answer.
+            local query result
             if ! user_manager_reachable; then
                 echo unknown
-            elif probe systemctl --user is-enabled --quiet app-org.kde.krdpserver.service 2>/dev/null ||
-                 probe systemctl --user is-active --quiet app-org.kde.krdpserver.service 2>/dev/null; then
-                echo krdp
-            else
-                echo xrdp
+                return
             fi
+            for query in is-enabled is-active; do
+                probe systemctl --user "$query" --quiet app-org.kde.krdpserver.service 2>/dev/null
+                result=$?
+                if [ "$result" -eq 0 ]; then
+                    echo krdp
+                    return
+                elif timed_out "$result"; then
+                    echo unknown
+                    return
+                fi
+            done
+            echo xrdp
             ;;
         *) printf 'Invalid LAPTOPCTL_RDP_BACKEND: use auto, krdp, or xrdp.\n' >&2; return 2 ;;
     esac
 }
 
 no_user_manager() {
-    printf 'Cannot reach the user service manager, so KRdp state is unknown.\n' >&2
+    printf 'The user service manager did not answer, so KRdp state is unknown.\n' >&2
     printf 'Run this from the desktop account'"'"'s login session, or set LAPTOPCTL_RDP_BACKEND=xrdp to use xrdp.\n' >&2
 }
 
@@ -113,12 +123,12 @@ rdp_status() {
     backend=$(rdp_backend) || return
     if [ "$backend" = unknown ]; then
         no_user_manager
-        systemctl status xrdp xrdp-sesman --no-pager
+        probe systemctl status xrdp xrdp-sesman --no-pager
         return 1
     elif [ "$backend" = krdp ]; then
-        systemctl --user status app-org.kde.krdpserver.service --no-pager
+        probe systemctl --user status app-org.kde.krdpserver.service --no-pager
     else
-        systemctl status xrdp xrdp-sesman --no-pager
+        probe systemctl status xrdp xrdp-sesman --no-pager
     fi
 }
 
@@ -239,7 +249,7 @@ network_devices() {
 }
 
 memory_summary() {
-    free -h 2>/dev/null | awk '
+    LC_ALL=C free -h 2>/dev/null | awk '
         $1 == "Mem:" && NF >= 7 { printf "RAM:       %s available / %s total\n", $7, $2; ram = 1 }
         $1 == "Swap:" && NF >= 3 { printf "Swap:      %s used / %s total\n", $3, $2; swap = 1 }
         END {
@@ -365,10 +375,19 @@ show_sessions() {
     fi
     printf "ID  USER      SERVICE       TYPE  REMOTE  STATE\n"
     found=0
+    incomplete=0
 
     for id in $(printf '%s\n' "$listing" | awk '$1 ~ /^[[:alnum:]_.-]+$/ { print $1 }'); do
         # A session can end between listing and lookup; skip it if so.
-        details=$(probe loginctl show-session "$id" -p Name -p Service -p Type -p Remote -p State 2>/dev/null) || continue
+        # A lookup that times out makes the listing incomplete instead.
+        details=$(probe loginctl show-session "$id" -p Name -p Service -p Type -p Remote -p State 2>/dev/null)
+        result=$?
+        if timed_out "$result"; then
+            incomplete=1
+            continue
+        elif [ "$result" -ne 0 ]; then
+            continue
+        fi
         user="" service="" type="" remote="" state=""
         while IFS='=' read -r key value; do
             case "$key" in
@@ -388,6 +407,10 @@ show_sessions() {
             "$id" "$user" "$service" "$type" "$remote" "$state"
     done
 
+    if [ "$incomplete" -eq 1 ]; then
+        printf 'Some sessions could not be read: loginctl timed out.\n' >&2
+        return 1
+    fi
     if [ "$found" -eq 0 ]; then
         if [ "$exclude_xrdp" = "--exclude-xrdp" ]; then
             echo "No non-XRDP sessions."
@@ -515,7 +538,7 @@ case "${1:-status}" in
                 ;;
             status)
                 [ "$#" -eq 2 ] || usage_error 'too many arguments' 'laptopctl gui status'
-                systemctl status display-manager.service --no-pager
+                probe systemctl status display-manager.service --no-pager
                 ;;
             --help|-h) show_help ;;
             *) usage_error "unknown GUI action: ${2:-<missing>}" 'laptopctl gui {on|off|status}' ;;

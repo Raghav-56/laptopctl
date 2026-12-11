@@ -1,5 +1,6 @@
 import importlib.machinery
 import importlib.util
+import contextlib
 import io
 import os
 import pathlib
@@ -266,6 +267,25 @@ class RamParsing(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertTrue(err.getvalue().startswith('Error: cannot read MemAvailable'))
         self.assertNotIn('Traceback', err.getvalue())
+
+    def test_expire_failure_schedules_retry(self):
+        """S29: a failed expiration keeps its state and schedules another attempt."""
+        token = 'a' * 32
+        calls = []
+        err = io.StringIO()
+        with patch.object(ram.os, 'geteuid', return_value=0), \
+             patch.object(ram, 'locked', contextlib.nullcontext), \
+             patch.object(ram, 'restore', side_effect=ram.RamError('systemctl did not finish within 120 seconds')), \
+             patch.object(ram, 'command', lambda *args: calls.append(args) or ''), \
+             redirect_stderr(err):
+            code = ram.main(['_expire', '61111', token])
+        self.assertEqual(code, 1)
+        self.assertEqual(len(calls), 1)
+        retry = calls[0]
+        self.assertEqual(retry[0], 'systemd-run')
+        self.assertIn('--on-active=60s', retry)
+        self.assertEqual(retry[-3:], ('_expire', '61111', token))
+        self.assertTrue(any(arg.startswith('--unit=laptopctl-ram-61111-aaaaaaaa-retry-') for arg in retry))
 
 
 if __name__ == '__main__':

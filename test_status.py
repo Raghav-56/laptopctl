@@ -488,5 +488,49 @@ class HelpersAndUsage(StatusBase):
                 self.assertIn('Usage:', result.stdout)
 
 
+class Bounded(StatusBase):
+    """S30-S32: probes that time out are reported, never mistaken for answers."""
+
+    def test_rdp_off_refuses_when_krdp_probe_times_out(self):
+        """S30: KRdp disabled but is-active hangs: rdp off must not stop xrdp and claim success."""
+        self.fake('systemctl', '''case "$*" in
+  "--user show-environment") echo A=b ;;
+  "--user is-enabled"*) exit 1 ;;
+  "--user is-active"*) exec sleep 30 ;;
+  *) exit 0 ;;
+esac
+''')
+        result = self.run_cli('rdp', 'off')
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('KRdp state is unknown', result.stderr)
+        self.assertFalse([c for c in self.calls() if c.startswith('sudo')], self.calls())
+
+    def test_session_lookup_timeout_is_an_error(self):
+        """S31: a show-session timeout makes sessions fail instead of listing nothing."""
+        self.fake('loginctl', '''case "$1" in
+  list-sessions) echo "7 1000 alice seat0 tty1" ;;
+  show-session) exec sleep 30 ;;
+esac
+''')
+        result = self.run_cli('sessions')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('could not be read', result.stderr)
+        self.assertNotIn('No sessions.', result.stdout)
+
+    def test_detailed_status_is_bounded(self):
+        """S32: rdp status and gui status time out instead of hanging."""
+        self.fake('systemctl', '''case "$*" in
+  status*) exec sleep 30 ;;
+  *) exit 0 ;;
+esac
+''')
+        self.env['LAPTOPCTL_RDP_BACKEND'] = 'xrdp'
+        for args in (('rdp', 'status'), ('gui', 'status')):
+            with self.subTest(args=args):
+                result = self.run_cli(*args)
+                self.assertLess(self.elapsed, 10)
+                self.assertNotEqual(result.returncode, 0)
+
+
 if __name__ == '__main__':
     unittest.main()
