@@ -18,6 +18,7 @@ import uuid
 
 INSTALL_PATH = Path('/usr/local/libexec/laptopctl-ram')
 STATE_DIR = Path('/run/laptopctl-ram')
+PERSISTENT_CONTROL = Path('/etc/systemd/system.control')
 LIMITS = ('MemoryHigh', 'MemoryMax', 'MemorySwapMax')
 COMMAND_TIMEOUT = 120
 
@@ -178,13 +179,21 @@ def stop_timer_quietly(state):
         pass
 
 
-def caps_are(uid, values):
-    """Whether the account's live caps are values; False if they cannot be read."""
+def saved_caps_are(uid, values):
+    """Whether set-property's persistent drop-ins hold values; False if they cannot be read.
+
+    They are the record of what was saved: unlike the live caps, they do not
+    already match when the new caps equal a boost's.
+    """
     try:
-        current = properties(uid)
-    except BaseException:  # a second Ctrl-C here means "unknown", not a crash
+        for key in LIMITS:
+            path = PERSISTENT_CONTROL / f'{slice_name(uid)}.d' / f'50-{key}.conf'
+            lines = [line for line in path.read_text().splitlines() if line.startswith(f'{key}=')]
+            if not lines or lines[-1] != f'{key}={values[key]}':
+                return False
+    except BaseException:  # unreadable, or a second Ctrl-C here, means "not saved"
         return False
-    return all(current[key] == str(values[key]) for key in LIMITS)
+    return True
 
 
 def schedule_retry(uid, token, delay=60):
@@ -247,10 +256,9 @@ def change(args):
             try:
                 apply(uid, values, runtime=False)
             except BaseException:  # including Ctrl-C and a timeout
-                # systemd may have saved the caps before the failure reached us.
-                # set-property also changes the live caps, so they tell: keep the
-                # new baseline only if they changed, else put the old one back.
-                if not caps_are(uid, values):
+                # systemd may have saved the caps before the failure reached us:
+                # keep the new baseline only if its drop-ins say so.
+                if not saved_caps_are(uid, values):
                     with contextlib.suppress(OSError):
                         write_state(uid, old_state)
                 raise
