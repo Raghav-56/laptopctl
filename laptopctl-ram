@@ -9,7 +9,6 @@ import os
 from pathlib import Path
 import pwd
 import re
-import signal
 import subprocess
 import sys
 import tempfile
@@ -179,18 +178,6 @@ def stop_timer_quietly(state):
         pass
 
 
-@contextlib.contextmanager
-def uninterruptible():
-    """Ignore Ctrl-C, SIGTERM and SIGHUP here and in the commands run meanwhile."""
-    signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
-    previous = {number: signal.signal(number, signal.SIG_IGN) for number in signals}
-    try:
-        yield
-    finally:
-        for number, handler in previous.items():
-            signal.signal(number, handler)
-
-
 def schedule_retry(uid, token, delay=60):
     command('systemd-run', '--quiet', '--collect',
             f'--unit=laptopctl-ram-{uid}-{token[:8]}-retry-{time.time_ns()}',
@@ -240,33 +227,14 @@ def change(args):
     old_state = read_state(uid)
     baseline = old_state['baseline'] if old_state else {key: current[key] for key in LIMITS}
     if args.action == 'set':
-        if not old_state:
-            apply(uid, values, runtime=False)
-        else:
-            # Go straight from the boost to the new caps: restoring the baseline
-            # first would lower the cap and could kill a job using more than it.
-            # The saved caps become the boost's baseline before they are saved,
-            # so if any later step fails the still-armed timer restores them.
-            write_state(uid, {**old_state, 'baseline': {key: str(values[key]) for key in LIMITS}})
-            # Ctrl-C could stop systemctl after systemd has saved the caps
-            # but before we hear so, leaving the timer the wrong baseline.
-            try:
-                with uninterruptible():
-                    apply(uid, values, runtime=False)
-            except (RamError, OSError) as error:
-                # After a timeout we cannot tell whether systemd saved them.
-                with contextlib.suppress(OSError):
-                    write_state(uid, old_state)
-                raise RamError(f'{error}. The new caps may not have been saved and the boost still '
-                               'ends with the old ones: run the command again.') from None
-            runtime_override(uid).unlink(missing_ok=True)
-            command('systemctl', 'daemon-reload')
-            # The reload can bring back another drop-in that sorts after the
-            # saved caps; apply them again so they are the live caps, as on a
-            # set without a boost.
-            apply(uid, values, runtime=False)
-            state_file(uid).unlink()
-            stop_timer_quietly(old_state)
+        if old_state:
+            # Ending the boost here would drop to the old caps first, which can
+            # kill a job using more than them, and saving over a live boost
+            # cannot be rolled back cleanly if systemctl fails or times out.
+            until = time.strftime('%H:%M', time.localtime(old_state['expires']))
+            raise RamError(f'{account.pw_name} has a temporary increase until {until}. Let it end, '
+                           f'or run "laptopctl ram restore {account.pw_name}", then save the caps.')
+        apply(uid, values, runtime=False)
         print(f'Saved caps for {account.pw_name}. They persist after reboot.')
         return
     token = uuid.uuid4().hex

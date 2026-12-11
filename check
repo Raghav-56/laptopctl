@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-bash -n laptopctl shell/bashrc.bash
+for script in laptopctl check shell/bashrc.bash; do bash -n "$script"; done
 sh -n shell/path.sh
 python3 -c 'import ast, sys
 for name in sys.argv[1:]:
