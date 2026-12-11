@@ -561,6 +561,35 @@ esac
         self.assertEqual(result.returncode, 1)
         self.assertIn('could not be read', result.stderr)
 
+    def test_xrdp_fallback_with_systemd_249_missing_unit(self):
+        """S36: systemd 249 reports a missing KRdp unit only on stderr; rdp off still uses xrdp."""
+        self.fake('systemctl', '''case "$*" in
+  "--user show-environment") echo A=b ;;
+  "--user is-enabled"*) echo "Failed to get unit file state for app-org.kde.krdpserver.service: No such file or directory" >&2; exit 1 ;;
+  "--user is-active"*) echo inactive; exit 3 ;;
+  *) exit 0 ;;
+esac
+''')
+        result = self.run_cli('rdp', 'off')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('sudo systemctl stop xrdp xrdp-sesman', self.calls())
+
+    def test_boot_status_and_kde_check_are_bounded(self):
+        """S37: boot status and the KDE check before rdp on time out instead of hanging."""
+        self.fake('systemctl', '''case "$*" in
+  get-default|"--user is-active --quiet plasma-core.target") exec sleep 30 ;;
+  "--user show-environment") echo A=b ;;
+  "--user is-enabled"*) echo enabled ;;
+  *) exit 0 ;;
+esac
+''')
+        for args in (('boot', 'status'), ('rdp', 'on')):
+            with self.subTest(args=args):
+                result = self.run_cli(*args)
+                self.assertLess(self.elapsed, 10)
+                self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn('systemctl --user start app-org.kde.krdpserver.service', self.calls())
+
 
 if __name__ == '__main__':
     unittest.main()

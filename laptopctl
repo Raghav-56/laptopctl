@@ -51,21 +51,25 @@ rdp_backend() {
     case "${LAPTOPCTL_RDP_BACKEND:-auto}" in
         krdp|xrdp) printf '%s\n' "$LAPTOPCTL_RDP_BACKEND" ;;
         auto)
-            # Fall back to xrdp only when both KRdp queries gave a definite answer.
-            # systemctl prints a state word for a real answer and nothing on a
-            # bus error or timeout.
+            # Fall back to xrdp only when both KRdp queries gave a definite answer:
+            # a state word such as "disabled" or "not-found", or systemd 249's
+            # (Ubuntu 22.04) missing-unit message for is-enabled. Anything else,
+            # including "Failed to connect to bus", is a bus error or timeout.
             local query answer result
             if ! user_manager_reachable; then
                 echo unknown
                 return
             fi
             for query in is-enabled is-active; do
-                answer=$(probe systemctl --user "$query" app-org.kde.krdpserver.service 2>/dev/null)
+                answer=$(probe systemctl --user "$query" app-org.kde.krdpserver.service 2>&1)
                 result=$?
                 if [ "$result" -eq 0 ]; then
                     echo krdp
                     return
-                elif timed_out "$result" || [ -z "$answer" ]; then
+                elif timed_out "$result"; then
+                    echo unknown
+                    return
+                elif ! [[ $answer =~ ^[a-z-]+$ || $answer == "Failed to get unit file state for app-org.kde.krdpserver.service: No such file or directory" ]]; then
                     echo unknown
                     return
                 fi
@@ -108,7 +112,7 @@ rdp_change() {
         no_user_manager
         return 1
     elif [ "$backend" = krdp ]; then
-        if [ "$1" = start ] && ! systemctl --user is-active --quiet plasma-core.target; then
+        if [ "$1" = start ] && ! probe systemctl --user is-active --quiet plasma-core.target; then
             printf 'KDE is not running. Start it with laptopctl gui on first.\n' >&2
             return 1
         fi
@@ -613,7 +617,7 @@ case "${1:-status}" in
                 ;;
             status)
                 [ "$#" -eq 2 ] || usage_error 'too many arguments' 'laptopctl boot status'
-                systemctl get-default
+                probe systemctl get-default
                 ;;
             --help|-h) show_help ;;
             *) usage_error "unknown boot action: ${2:-<missing>}" 'laptopctl boot {gui|headless|status}' ;;

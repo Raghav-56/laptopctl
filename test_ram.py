@@ -19,6 +19,7 @@ ram = importlib.util.module_from_spec(spec)
 loader.exec_module(ram)
 G = 1024 ** 3
 FIXTURES = Path(__file__).with_name('fixtures')
+APPLY = ram.apply
 
 
 class RamCommands(unittest.TestCase):
@@ -92,6 +93,39 @@ class RamCommands(unittest.TestCase):
         self.assertIsNone(ram.read_state(61111))
         self.assertEqual(self.values['MemoryMax'], str(10 * G))
         self.assertFalse(self.applied[-1][1])
+
+    def test_failed_renewal_keeps_old_boost_and_its_timer(self):
+        """S38: if the renewal timer cannot be registered, the old boost keeps its state and timer."""
+        self.change('boost', 'test-account', '12G')
+        old = ram.read_state(61111)
+        self.calls.clear()
+        self.fail_timer = True
+        with self.assertRaisesRegex(ram.RamError, 'timer unavailable'):
+            self.change('boost', 'test-account', '14G')
+        self.assertEqual(ram.read_state(61111), old)
+        self.assertFalse([c for c in self.calls if c[:2] == ('systemctl', 'stop')], self.calls)
+        self.assertEqual(self.values['MemoryMax'], str(12 * G))
+        self.fail_timer = False
+        self.assertTrue(ram.restore(61111, old['token']))
+        self.assertEqual(self.values['MemoryMax'], str(8 * G))
+
+    def test_failed_boost_cleanup_keeps_new_timer(self):
+        """S39: if applying a boost and then its cleanup fail, the new timer is not stopped."""
+        self.change('boost', 'test-account', '12G')
+        self.calls.clear()
+        def command(*args):
+            self.calls.append(args)
+            if args[:2] == ('systemctl', 'daemon-reload'):
+                raise ram.RamError('systemctl did not finish within 120 seconds')
+            return 'loaded' if args[:2] == ('systemctl', 'show') else ''
+        with patch.object(ram, 'command', command):
+            with self.assertRaisesRegex(ram.RamError, 'did not finish'):
+                self.change('boost', 'test-account', '14G')
+        new = ram.read_state(61111)
+        stopped = [c[2] for c in self.calls if c[:2] == ('systemctl', 'stop')]
+        self.assertNotIn(new['timer'] + '.timer', stopped)
+        self.assertTrue(ram.restore(61111, new['token']))
+        self.assertEqual(self.values['MemoryMax'], str(8 * G))
 
     def test_timer_failure_leaves_baseline_and_no_state(self):
         self.fail_timer = True
@@ -270,22 +304,34 @@ class RamParsing(unittest.TestCase):
 
     def test_expire_failure_schedules_retry(self):
         """S29: a failed expiration keeps its state and schedules another attempt."""
-        token = 'a' * 32
+        harness = RamCommands('test_boost_restores_original_limits')
+        harness.setUp()
+        self.addCleanup(harness.doCleanups)
+        harness.change('boost', 'test-account', '12G')
+        state = ram.read_state(61111)
+        token = state['token']
         calls = []
+        def command(*args):
+            calls.append(args)
+            if args[:2] == ('systemctl', 'set-property') or args[:2] == ('systemctl', 'daemon-reload'):
+                raise ram.RamError('systemctl did not finish within 120 seconds')
+            return ''
         err = io.StringIO()
         with patch.object(ram.os, 'geteuid', return_value=0), \
              patch.object(ram, 'locked', contextlib.nullcontext), \
-             patch.object(ram, 'restore', side_effect=ram.RamError('systemctl did not finish within 120 seconds')), \
-             patch.object(ram, 'command', lambda *args: calls.append(args) or ''), \
+             patch.object(ram, 'apply', APPLY), \
+             patch.object(ram, 'command', command), \
              redirect_stderr(err):
             code = ram.main(['_expire', '61111', token])
         self.assertEqual(code, 1)
-        self.assertEqual(len(calls), 1)
-        retry = calls[0]
+        self.assertEqual(ram.read_state(61111), state)
+        retries = [c for c in calls if c[0] == 'systemd-run']
+        self.assertEqual(len(retries), 1, calls)
+        retry = retries[0]
         self.assertEqual(retry[0], 'systemd-run')
         self.assertIn('--on-active=60s', retry)
         self.assertEqual(retry[-3:], ('_expire', '61111', token))
-        self.assertTrue(any(arg.startswith('--unit=laptopctl-ram-61111-aaaaaaaa-retry-') for arg in retry))
+        self.assertTrue(any(arg.startswith(f'--unit=laptopctl-ram-61111-{token[:8]}-retry-') for arg in retry))
 
     def test_expire_failure_without_retry_says_so(self):
         """S35: when the retry cannot be scheduled either, the error says the caps stay and how to restore."""
@@ -301,6 +347,7 @@ class RamParsing(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn('no retry could be scheduled', err.getvalue())
         self.assertIn('laptopctl ram restore', err.getvalue())
+        self.assertRegex(err.getvalue(), r'laptopctl ram restore \S+" runs')
 
 
 if __name__ == '__main__':

@@ -171,6 +171,13 @@ def stop_timer(state):
             command('systemctl', 'stop', unit)
 
 
+def stop_timer_quietly(state):
+    try:
+        stop_timer(state)
+    except (RamError, OSError):
+        pass
+
+
 def schedule_retry(uid, token, delay=60):
     command('systemd-run', '--quiet', '--collect',
             f'--unit=laptopctl-ram-{uid}-{token[:8]}-retry-{time.time_ns()}',
@@ -223,25 +230,34 @@ def change(args):
         apply(uid, values, runtime=False)
         print(f'Saved caps for {account.pw_name}. They persist after reboot.')
         return
-    if old_state:
-        stop_timer(old_state)
     token = uuid.uuid4().hex
     state = {'user': account.pw_name, 'uid': uid, 'token': token,
              'timer': f'laptopctl-ram-{uid}-{token[:8]}', 'baseline': baseline,
              'expires': time.time() + args.duration, 'boost': values}
-    write_state(uid, state)
+    # Register the new timer before touching the old boost: if registration
+    # fails, the old state and its timer are still in place.
+    command('systemd-run', '--quiet', '--collect', f'--unit={state["timer"]}',
+            f'--on-active={args.duration}s', '--timer-property=AccuracySec=1s',
+            '--timer-property=RemainAfterElapse=no', str(INSTALL_PATH),
+            '_expire', str(uid), token)
     try:
-        command('systemd-run', '--quiet', '--collect', f'--unit={state["timer"]}',
-                f'--on-active={args.duration}s', '--timer-property=AccuracySec=1s',
-                '--timer-property=RemainAfterElapse=no', str(INSTALL_PATH),
-                '_expire', str(uid), token)
+        write_state(uid, state)
+    except OSError:
+        stop_timer_quietly(state)
+        raise
+    if old_state:
+        # Its token no longer matches the state, so the old timer would do nothing.
+        stop_timer_quietly(old_state)
+    try:
         apply_boost(uid, values)
     except (RamError, OSError):
-        stop_timer(state)
+        # The new timer stays until the baseline is back, so a cleanup that
+        # fails here is still undone when the timer fires.
         runtime_override(uid).unlink(missing_ok=True)
         command('systemctl', 'daemon-reload')
         apply(uid, baseline, runtime=True)
         state_file(uid).unlink(missing_ok=True)
+        stop_timer_quietly(state)
         raise
     seconds = args.duration
     wait = f'{seconds // 3600}h {seconds % 3600 // 60}m {seconds % 60}s'
@@ -300,9 +316,13 @@ def main(argv=None):
                     try:
                         schedule_retry(int(argv[1]), argv[2])
                     except (RamError, OSError) as retry_error:
+                        try:
+                            name = pwd.getpwuid(int(argv[1])).pw_name
+                        except KeyError:
+                            name = 'USER'
                         raise RamError(f'restoring caps for uid {argv[1]} failed ({error}) and no retry could be '
                                        f'scheduled ({retry_error}); the temporary caps stay in place until '
-                                       f'"laptopctl ram restore" runs as root or the machine reboots') from None
+                                       f'"laptopctl ram restore {name}" runs or the machine reboots') from None
                     raise
             return 0
         args = parser().parse_args(argv)
