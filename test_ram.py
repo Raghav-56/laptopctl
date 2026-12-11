@@ -4,7 +4,7 @@ import contextlib
 import io
 import os
 import pathlib
-import shutil
+import signal
 from pathlib import Path
 import subprocess
 import tempfile
@@ -37,7 +37,6 @@ class RamCommands(unittest.TestCase):
         self.patch('properties', lambda _: self.values.copy())
         self.patch('memory_info', lambda: {'MemTotal': 24 * G, 'SwapTotal': 8 * G})
         self.patch('runtime_override', lambda _: Path(self.temp.name) / 'runtime.conf')
-        self.patch('PERSISTENT_CONTROL', Path(self.temp.name) / 'system.control')
         self.patch('apply', self.apply)
         self.patch('command', self.command)
 
@@ -49,13 +48,6 @@ class RamCommands(unittest.TestCase):
     def apply(self, uid, values, runtime):
         self.values.update({key: str(value) for key, value in values.items()})
         self.applied.append((values.copy(), runtime))
-        if not runtime:  # what systemctl set-property writes for a persistent change
-            folder = ram.PERSISTENT_CONTROL / f'{ram.slice_name(uid)}.d'
-            folder.mkdir(parents=True, exist_ok=True)
-            for key, value in values.items():
-                (folder / f'50-{key}.conf').write_text(
-                    '# This is a drop-in unit file extension, created via "systemctl set-property"\n'
-                    f'# or an equivalent operation. Do not edit.\n[Slice]\n{key}={value}\n')
 
     def command(self, *args):
         self.calls.append(args)
@@ -158,7 +150,6 @@ class RamCommands(unittest.TestCase):
                 if fail == {'restore': ('apply', False), 'set': ('apply', True)}[action]:
                     continue  # restore makes only runtime changes, set only persistent ones
                 with self.subTest(action=action, fail=fail):
-                    shutil.rmtree(ram.PERSISTENT_CONTROL, ignore_errors=True)  # nothing saved by earlier subtests
                     self.change('boost', 'test-account', '12G')
                     state = ram.read_state(61111)
                     self.calls.clear()
@@ -173,7 +164,7 @@ class RamCommands(unittest.TestCase):
                     left = ram.read_state(61111)
                     self.assertEqual({k: v for k, v in left.items() if k != 'baseline'},
                                      {k: v for k, v in state.items() if k != 'baseline'})
-                    saved = action == 'set' and fail != ('apply', False)
+                    saved = action == 'set' and fail == ('systemctl', 'daemon-reload')
                     # Once set has saved its caps, the timer restores those instead of the old baseline.
                     self.assertEqual(left['baseline']['MemoryMax'], str(10 * G if saved else 8 * G))
                     self.assertTrue(ram.restore(61111, state['token']))
@@ -222,40 +213,31 @@ class RamCommands(unittest.TestCase):
         reload = self.calls.index(('systemctl', 'daemon-reload'))
         self.assertEqual(self.calls[reload + 1], ('apply', 10 * G, False), self.calls)
 
-    def test_interrupted_set_during_a_boost_puts_the_old_baseline_back(self):
-        """S43b: Ctrl-C while the caps are being saved leaves the boost's original baseline for its timer."""
+    def test_set_during_a_boost_cannot_be_interrupted_while_saving(self):
+        """S43b: Ctrl-C, SIGTERM and SIGHUP are ignored while set saves the caps, and only then."""
+        self.change('boost', 'test-account', '12G')
+        seen = []
+        numbers = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+        def apply(uid, values, runtime):
+            seen.append((runtime, [signal.getsignal(n) for n in numbers]))
+            self.apply(uid, values, runtime)
+        before = [signal.getsignal(n) for n in numbers]
+        with patch.object(ram, 'apply', apply):
+            self.change('set', 'test-account', '14G')
+        self.assertEqual(seen[0], (False, [signal.SIG_IGN] * 3))
+        self.assertEqual(seen[1][1], before)  # the second apply, after the reload
+        self.assertEqual([signal.getsignal(n) for n in numbers], before)
+
+    def test_set_that_may_not_have_saved_keeps_the_old_baseline(self):
+        """S43c: if systemctl fails or times out while saving, the timer keeps the old baseline and set says to retry."""
         self.change('boost', 'test-account', '12G')
         state = ram.read_state(61111)
-        with patch.object(ram, 'apply', side_effect=KeyboardInterrupt):
-            with self.assertRaises(KeyboardInterrupt):
+        def saved_then_failed(uid, values, runtime):
+            self.apply(uid, values, runtime)
+            raise ram.RamError('systemctl did not finish within 120 seconds')
+        with patch.object(ram, 'apply', saved_then_failed):
+            with self.assertRaisesRegex(ram.RamError, 'did not finish.*run the command again'):
                 self.change('set', 'test-account', '14G')
-        self.assertEqual(ram.read_state(61111), state)
-
-    def test_set_interrupted_after_systemd_saved_keeps_the_new_baseline(self):
-        """S43c: if the caps were saved before Ctrl-C or a timeout reached us, the timer restores the saved caps."""
-        for error in (KeyboardInterrupt(), ram.RamError('systemctl did not finish within 120 seconds')):
-            with self.subTest(error=error):
-                self.change('boost', 'test-account', '12G')
-                state = ram.read_state(61111)
-                def saved_then_failed(uid, values, runtime):
-                    self.apply(uid, values, runtime)
-                    raise error
-                with patch.object(ram, 'apply', saved_then_failed):
-                    with self.assertRaises(type(error)):
-                        self.change('set', 'test-account', '14G')
-                left = ram.read_state(61111)
-                self.assertEqual(left['token'], state['token'])
-                self.assertEqual(left['baseline']['MemoryMax'], str(14 * G))
-                ram.restore(61111, state['token'])
-                self.values.update(MemoryHigh=str(6 * G), MemoryMax=str(8 * G))
-
-    def test_interrupted_set_to_the_boosts_own_caps_keeps_the_old_baseline(self):
-        """S43d: set to the boost's caps, interrupted before saving: the live caps already match, the saved ones do not."""
-        self.change('boost', 'test-account', '12G')
-        state = ram.read_state(61111)
-        with patch.object(ram, 'apply', side_effect=KeyboardInterrupt):
-            with self.assertRaises(KeyboardInterrupt):
-                self.change('set', 'test-account', '12G')
         self.assertEqual(ram.read_state(61111), state)
 
     def test_set_during_a_boost_changes_nothing_if_the_state_cannot_be_written(self):
