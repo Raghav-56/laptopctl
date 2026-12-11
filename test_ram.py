@@ -212,6 +212,15 @@ class RamCommands(unittest.TestCase):
         reload = self.calls.index(('systemctl', 'daemon-reload'))
         self.assertEqual(self.calls[reload + 1], ('apply', 10 * G, False), self.calls)
 
+    def test_interrupted_set_during_a_boost_puts_the_old_baseline_back(self):
+        """S43b: Ctrl-C while the caps are being saved leaves the boost's original baseline for its timer."""
+        self.change('boost', 'test-account', '12G')
+        state = ram.read_state(61111)
+        with patch.object(ram, 'apply', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.change('set', 'test-account', '14G')
+        self.assertEqual(ram.read_state(61111), state)
+
     def test_set_during_a_boost_changes_nothing_if_the_state_cannot_be_written(self):
         """S43: if the new baseline cannot be recorded (ENOSPC), set fails before saving any caps."""
         self.change('boost', 'test-account', '12G')

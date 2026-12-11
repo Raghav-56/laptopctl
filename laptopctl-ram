@@ -237,7 +237,7 @@ def change(args):
             write_state(uid, {**old_state, 'baseline': {key: str(values[key]) for key in LIMITS}})
             try:
                 apply(uid, values, runtime=False)
-            except (RamError, OSError):
+            except BaseException:  # including Ctrl-C: the caps were not saved
                 with contextlib.suppress(OSError):
                     write_state(uid, old_state)
                 raise
