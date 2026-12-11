@@ -52,18 +52,20 @@ rdp_backend() {
         krdp|xrdp) printf '%s\n' "$LAPTOPCTL_RDP_BACKEND" ;;
         auto)
             # Fall back to xrdp only when both KRdp queries gave a definite answer.
-            local query result
+            # systemctl prints a state word for a real answer and nothing on a
+            # bus error or timeout.
+            local query answer result
             if ! user_manager_reachable; then
                 echo unknown
                 return
             fi
             for query in is-enabled is-active; do
-                probe systemctl --user "$query" --quiet app-org.kde.krdpserver.service 2>/dev/null
+                answer=$(probe systemctl --user "$query" app-org.kde.krdpserver.service 2>/dev/null)
                 result=$?
                 if [ "$result" -eq 0 ]; then
                     echo krdp
                     return
-                elif timed_out "$result"; then
+                elif timed_out "$result" || [ -z "$answer" ]; then
                     echo unknown
                     return
                 fi
@@ -366,7 +368,7 @@ show_status() {
 show_sessions() {
     exclude_xrdp=${1:-}
     [ "$exclude_xrdp" = "-x" ] && exclude_xrdp="--exclude-xrdp"
-    local listing result details
+    local listing result details lowered
     listing=$(probe loginctl list-sessions --no-legend)
     result=$?
     if [ "$result" -ne 0 ]; then
@@ -379,13 +381,15 @@ show_sessions() {
 
     for id in $(printf '%s\n' "$listing" | awk '$1 ~ /^[[:alnum:]_.-]+$/ { print $1 }'); do
         # A session can end between listing and lookup; skip it if so.
-        # A lookup that times out makes the listing incomplete instead.
-        details=$(probe loginctl show-session "$id" -p Name -p Service -p Type -p Remote -p State 2>/dev/null)
+        # Any other failed lookup (timeout, bus error) makes the listing incomplete.
+        details=$(probe loginctl show-session "$id" -p Name -p Service -p Type -p Remote -p State 2>&1)
         result=$?
-        if timed_out "$result"; then
+        if [ "$result" -ne 0 ]; then
+            lowered=${details,,}
+            if ! timed_out "$result" && [[ $lowered == *"not known"* || $lowered == *"no session"* ]]; then
+                continue
+            fi
             incomplete=1
-            continue
-        elif [ "$result" -ne 0 ]; then
             continue
         fi
         user="" service="" type="" remote="" state=""
@@ -408,7 +412,7 @@ show_sessions() {
     done
 
     if [ "$incomplete" -eq 1 ]; then
-        printf 'Some sessions could not be read: loginctl timed out.\n' >&2
+        printf 'Some sessions could not be read (loginctl failed or timed out).\n' >&2
         return 1
     fi
     if [ "$found" -eq 0 ]; then

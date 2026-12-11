@@ -295,9 +295,14 @@ def main(argv=None):
             with locked():
                 try:
                     restore(int(argv[1]), argv[2])
-                except (RamError, OSError):
+                except (RamError, OSError) as error:
                     # The one-shot timer will not fire again; try again soon.
-                    schedule_retry(int(argv[1]), argv[2])
+                    try:
+                        schedule_retry(int(argv[1]), argv[2])
+                    except (RamError, OSError) as retry_error:
+                        raise RamError(f'restoring caps for uid {argv[1]} failed ({error}) and no retry could be '
+                                       f'scheduled ({retry_error}); the temporary caps stay in place until '
+                                       f'"laptopctl ram restore" runs as root or the machine reboots') from None
                     raise
             return 0
         args = parser().parse_args(argv)

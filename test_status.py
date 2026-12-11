@@ -19,6 +19,8 @@ DEFAULT_FAKES = {
   get-default) echo graphical.target ;;
   "show display-manager.service"*) echo sddm.service ;;
   "--user show-environment") echo A=b ;;
+  "--user is-enabled"*) echo disabled; exit 1 ;;
+  "--user is-active"*) echo inactive; exit 3 ;;
   "--user "*) exit 1 ;;
   is-active*) echo active ;;
 esac
@@ -166,6 +168,8 @@ class SystemctlStatus(StatusBase):
         self.fake('systemctl', '''case "$*" in
   get-default) exec sleep 30 ;;
   "--user show-environment") echo A=b ;;
+  "--user is-enabled"*) echo disabled; exit 1 ;;
+  "--user is-active"*) echo inactive; exit 3 ;;
   "--user "*) exit 1 ;;
   is-active*) echo active ;;
 esac
@@ -191,7 +195,7 @@ class Sessions(StatusBase):
       1) printf 'Name=alice\\nService=sshd\\nType=tty\\nRemote=yes\\nState=active\\n' ;;
       2) printf 'Name=bob\\nService=xrdp-sesman\\nType=x11\\nRemote=yes\\nState=online\\n' ;;
       c3) printf 'Name=carol\\nService=sddm\\nType=wayland\\nRemote=no\\nState=active\\n' ;;
-      *) echo "Failed to get session" >&2; exit 1 ;;
+      *) echo "Failed to get session: No session '$2' known." >&2; exit 1 ;;
     esac ;;
 esac
 ''')
@@ -259,10 +263,10 @@ esac
         self.assertEqual(self.rows(result), [['No', 'non-XRDP', 'sessions.']])
 
     def test_all_lookups_vanish(self):
-        """S9: if every lookup fails the result is 'No sessions.'."""
+        """S9: if every listed session has vanished the result is 'No sessions.'."""
         self.fake('loginctl', '''case "$1" in
   list-sessions) echo "7 1000 bob seat0" ;;
-  *) exit 1 ;;
+  *) echo "Failed to get session: No session '7' known." >&2; exit 1 ;;
 esac
 ''')
         result = self.run_cli('sessions')
@@ -495,7 +499,7 @@ class Bounded(StatusBase):
         """S30: KRdp disabled but is-active hangs: rdp off must not stop xrdp and claim success."""
         self.fake('systemctl', '''case "$*" in
   "--user show-environment") echo A=b ;;
-  "--user is-enabled"*) exit 1 ;;
+  "--user is-enabled"*) echo disabled; exit 1 ;;
   "--user is-active"*) exec sleep 30 ;;
   *) exit 0 ;;
 esac
@@ -530,6 +534,32 @@ esac
                 result = self.run_cli(*args)
                 self.assertLess(self.elapsed, 10)
                 self.assertNotEqual(result.returncode, 0)
+
+    def test_rdp_off_refuses_on_krdp_bus_error(self):
+        """S33: a KRdp query that fails with a bus error is not a definite answer."""
+        self.fake('systemctl', '''case "$*" in
+  "--user show-environment") echo A=b ;;
+  "--user is-enabled"*) echo disabled; exit 1 ;;
+  "--user is-active"*) echo "Failed to connect to bus: No such file or directory" >&2; exit 1 ;;
+  *) exit 0 ;;
+esac
+''')
+        result = self.run_cli('rdp', 'off')
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertFalse([c for c in self.calls() if c.startswith('sudo')], self.calls())
+
+    def test_session_lookup_bus_error_is_an_error(self):
+        """S34: a show-session bus error makes sessions fail; a vanished session does not."""
+        self.fake('loginctl', '''case "$1" in
+  list-sessions) echo "7 1000 alice seat0 tty1"; echo "8 1001 bob seat0 tty2" ;;
+  show-session)
+    if [ "$2" = 7 ]; then echo "Failed to get session: No session '7' known." >&2; exit 1; fi
+    echo "Failed to connect to bus: Connection refused" >&2; exit 1 ;;
+esac
+''')
+        result = self.run_cli('sessions')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('could not be read', result.stderr)
 
 
 if __name__ == '__main__':

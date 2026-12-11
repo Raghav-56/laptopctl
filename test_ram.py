@@ -287,6 +287,21 @@ class RamParsing(unittest.TestCase):
         self.assertEqual(retry[-3:], ('_expire', '61111', token))
         self.assertTrue(any(arg.startswith('--unit=laptopctl-ram-61111-aaaaaaaa-retry-') for arg in retry))
 
+    def test_expire_failure_without_retry_says_so(self):
+        """S35: when the retry cannot be scheduled either, the error says the caps stay and how to restore."""
+        err = io.StringIO()
+        def command(*args):
+            raise ram.RamError('systemd-run did not finish within 120 seconds')
+        with patch.object(ram.os, 'geteuid', return_value=0), \
+             patch.object(ram, 'locked', contextlib.nullcontext), \
+             patch.object(ram, 'restore', side_effect=ram.RamError('systemctl did not finish within 120 seconds')), \
+             patch.object(ram, 'command', command), \
+             redirect_stderr(err):
+            code = ram.main(['_expire', '61111', 'b' * 32])
+        self.assertEqual(code, 1)
+        self.assertIn('no retry could be scheduled', err.getvalue())
+        self.assertIn('laptopctl ram restore', err.getvalue())
+
 
 if __name__ == '__main__':
     unittest.main()

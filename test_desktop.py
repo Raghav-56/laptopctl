@@ -23,12 +23,16 @@ with open(os.environ['CALL_LOG'], 'a') as f:
     f.write(json.dumps([name, *args]) + '\\n')
 if name == 'sudo':
     sys.exit(0)
-if args[:3] == ['--user', 'is-enabled', '--quiet']:
-    sys.exit(0 if os.environ.get('HAS_KRDP') == '1' else 1)
+if args[:2] == ['--user', 'is-enabled']:
+    enabled = os.environ.get('HAS_KRDP') == '1'
+    print('enabled' if enabled else 'disabled')
+    sys.exit(0 if enabled else 1)
 if args[:3] == ['--user', 'is-active', '--quiet']:
-    target = args[-1]
-    key = 'KDE_RUNNING' if target == 'plasma-core.target' else 'KRDP_RUNNING'
-    sys.exit(0 if os.environ.get(key) == '1' else 1)
+    sys.exit(0 if os.environ.get('KDE_RUNNING') == '1' else 1)
+if args[:2] == ['--user', 'is-active']:
+    running = os.environ.get('KRDP_RUNNING') == '1'
+    print('active' if running else 'inactive')
+    sys.exit(0 if running else 3)
 if 'is-active' in args:
     print('active')
 elif args[:1] == ['show']:
