@@ -616,8 +616,8 @@ esac
         self.assertTrue([c for c in self.calls() if '--user' in c and 'krdpserver' in c and 'stop' in c],
                         self.calls())
 
-    def test_rdp_off_stops_active_krdp_after_a_slow_manager_check(self):
-        """S46: a user manager that is slow once but then reports KRdp active still gets KRdp stopped."""
+    def test_rdp_off_does_not_wait_on_a_separate_manager_check(self):
+        """S46: the backend comes from the KRdp queries alone, so a hung show-environment cannot hide an active KRdp."""
         self.env['LAPTOPCTL_RDP_BACKEND'] = 'auto'
         self.fake('systemctl', '''case "$*" in
   "--user show-environment") exec sleep 30 ;;
@@ -630,6 +630,21 @@ esac
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue([c for c in self.calls() if '--user' in c and 'krdpserver' in c and 'stop' in c],
                         self.calls())
+
+    def test_rdp_off_finds_xrdp_with_systemd_debug_logging(self):
+        """S47: SYSTEMD_LOG_LEVEL=debug in the caller's environment does not turn KRdp's "not-found" into unknown."""
+        self.env['LAPTOPCTL_RDP_BACKEND'] = 'auto'
+        self.env['SYSTEMD_LOG_LEVEL'] = 'debug'
+        self.fake('systemctl', '''[ "$SYSTEMD_LOG_LEVEL" = debug ] && echo "Bus n/a: changing state UNSET -> OPENING" >&2
+case "$*" in
+  "--user is-enabled app-org.kde.krdpserver.service") echo not-found; exit 4 ;;
+  "--user is-active app-org.kde.krdpserver.service") echo inactive; exit 3 ;;
+  *) exit 0 ;;
+esac
+''')
+        result = self.run_cli('rdp', 'off')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue([c for c in self.calls() if c.startswith('sudo') and 'xrdp' in c], self.calls())
 
     def test_boot_status_and_kde_check_are_bounded(self):
         """S37: boot status and the KDE check before rdp on time out instead of hanging."""
