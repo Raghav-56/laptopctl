@@ -159,9 +159,17 @@ class RamCommands(unittest.TestCase):
                                 ram.restore(61111)
                             else:
                                 self.change('set', 'test-account', '10G')
-                    self.assertEqual(ram.read_state(61111), state)
                     self.assertFalse([c for c in self.calls if c[:2] == ('systemctl', 'stop')], self.calls)
+                    left = ram.read_state(61111)
+                    self.assertEqual({k: v for k, v in left.items() if k != 'baseline'},
+                                     {k: v for k, v in state.items() if k != 'baseline'})
+                    saved = action == 'set' and fail != ('apply', False)
+                    # Once set has saved its caps, the timer restores those instead of the old baseline.
+                    self.assertEqual(left['baseline']['MemoryMax'], str(10 * G if saved else 8 * G))
                     self.assertTrue(ram.restore(61111, state['token']))
+                    self.assertEqual(self.values['MemoryMax'], str(10 * G if saved else 8 * G))
+                    if saved:
+                        self.values.update(MemoryHigh=str(6 * G), MemoryMax=str(8 * G))
 
     def test_manual_restore_stops_the_timer_after_restoring(self):
         """S40b: restore and set stop the boost's timer only after the new caps are applied."""

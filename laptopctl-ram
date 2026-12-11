@@ -234,6 +234,9 @@ def change(args):
         # file has to go.
         apply(uid, values, runtime=False)
         if old_state:
+            # The saved caps are the new baseline: if a step below fails, the
+            # boost's timer restores them, not the caps they replaced.
+            write_state(uid, {**old_state, 'baseline': {key: str(values[key]) for key in LIMITS}})
             runtime_override(uid).unlink(missing_ok=True)
             command('systemctl', 'daemon-reload')
             state_file(uid).unlink()
