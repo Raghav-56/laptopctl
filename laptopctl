@@ -54,11 +54,12 @@ rdp_backend() {
             # as SYSTEMD_LOG_LOCATION's. Anything else, including "Failed to
             # connect to bus" or "Permission denied", is a bus error or timeout.
             # A user manager that cannot be reached gives bus errors here, so
-            # it reads as unknown without a separate check. The log level is
-            # pinned so a caller's SYSTEMD_LOG_LEVEL=debug cannot bury the answer.
+            # it reads as unknown without a separate check. Logging is pinned
+            # so the caller's SYSTEMD_LOG_* settings can neither bury the answer
+            # in debug lines nor drop or colour systemd 249's message.
             local query answer result definite=1
             for query in is-enabled is-active; do
-                answer=$(SYSTEMD_LOG_LEVEL=err probe systemctl --user "$query" app-org.kde.krdpserver.service 2>&1)
+                answer=$(SYSTEMD_LOG_LEVEL=err SYSTEMD_LOG_TARGET=console SYSTEMD_LOG_COLOR=0 probe systemctl --user "$query" app-org.kde.krdpserver.service 2>&1)
                 result=$?
                 if [ "$result" -eq 0 ]; then
                     echo krdp

@@ -472,7 +472,7 @@ class HelpersAndUsage(StatusBase):
             ('rdp',), ('rdp', 'bogus'), ('rdp', 'off', 'x'),
             ('bl',), ('bl', 'bogus'), ('bl', 'on', 'x'),
             ('boot',), ('boot', 'bogus'), ('boot', 'gui', 'x'),
-            ('sessions', 'bogus'), ('s', '-x', 'y') if False else ('s', 'nope'),
+            ('sessions', 'bogus'), ('s', 'nope'),
             ('kill',), ('kill', '1', '2'), ('kill', 'a;b'), ('kill', 'a b'),
         ]
         for args in invocations:
@@ -562,17 +562,27 @@ esac
         self.assertIn('could not be read', result.stderr)
 
     def test_xrdp_fallback_with_systemd_249_missing_unit(self):
-        """S36: systemd 249 reports a missing KRdp unit only on stderr; rdp off still uses xrdp."""
+        """S36: systemd 249 reports a missing KRdp unit only in its error log; rdp off still uses xrdp,
+        even when the caller's SYSTEMD_LOG_TARGET or SYSTEMD_LOG_COLOR would drop or colour that log."""
         self.fake('systemctl', '''case "$*" in
   "--user show-environment") echo A=b ;;
-  "--user is-enabled"*) echo "Failed to get unit file state for app-org.kde.krdpserver.service: No such file or directory" >&2; exit 1 ;;
+  "--user is-enabled"*)
+    message="Failed to get unit file state for app-org.kde.krdpserver.service: No such file or directory"
+    [ "${SYSTEMD_LOG_COLOR:-0}" = 1 ] && message=$(printf '\\033[0;1;31m%s\\033[0m' "$message")
+    [ "$SYSTEMD_LOG_TARGET" = null ] || echo "$message" >&2
+    exit 1 ;;
   "--user is-active"*) echo inactive; exit 3 ;;
   *) exit 0 ;;
 esac
 ''')
-        result = self.run_cli('rdp', 'off')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('sudo systemctl stop xrdp xrdp-sesman', self.calls())
+        for setting in ({}, {'SYSTEMD_LOG_TARGET': 'null'}, {'SYSTEMD_LOG_COLOR': '1'}):
+            with self.subTest(setting=setting):
+                self.env.update(setting)
+                result = self.run_cli('rdp', 'off')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('sudo systemctl stop xrdp xrdp-sesman', self.calls())
+                for key in setting:
+                    del self.env[key]
 
     def test_xrdp_fallback_with_a_log_location_prefix(self):
         """S36b: SYSTEMD_LOG_LOCATION prefixes the systemd 249 message; it is still a missing unit."""
