@@ -42,16 +42,22 @@ def command(*args):
     return result.stdout.strip()
 
 
+def boolean(name):
+    """Read an environment variable as systemd does: True, False, or None if unset or invalid."""
+    value = os.environ.get(name, '').lower()
+    return True if value in ('1', 'yes', 'y', 'true', 't', 'on') else \
+        False if value in ('0', 'no', 'n', 'false', 'f', 'off') else None
+
+
 def systemctl_offline():
     # Offline, systemctl skips set-property, daemon-reload and stop and exits 0.
     # It is offline when SYSTEMD_OFFLINE is true, or, unless the variable is
-    # false, when / is not PID 1's root (a chroot), as systemd decides it.
-    value = os.environ.get('SYSTEMD_OFFLINE', '').lower()
-    if value in ('1', 'yes', 'y', 'true', 't', 'on'):
-        return True
-    if value in ('0', 'no', 'n', 'false', 'f', 'off'):
-        return False
-    if os.environ.get('SYSTEMD_IGNORE_CHROOT', '').lower() in ('1', 'yes', 'y', 'true', 't', 'on'):
+    # false, in a chroot as systemd decides it: SYSTEMD_IN_CHROOT (systemd 257
+    # and later), then SYSTEMD_IGNORE_CHROOT, then whether / is PID 1's root.
+    for name in ('SYSTEMD_OFFLINE', 'SYSTEMD_IN_CHROOT'):
+        if boolean(name) is not None:
+            return boolean(name)
+    if boolean('SYSTEMD_IGNORE_CHROOT'):
         return False
     try:
         ours, init = os.stat('/'), os.stat('/proc/1/root')
@@ -154,10 +160,11 @@ def unit_paths():
 
 
 def drop_in_dirs(uid, paths):
-    # systemd's order: the slice's own directory under every unit path, then
-    # the "user-" prefix directory under every unit path, then the type's.
-    return [directory / name for name in (f'{slice_name(uid)}.d', 'user-.slice.d', 'slice.d')
-            for directory in paths]
+    # systemd's order (checked against systemd 259's own loader): under each
+    # unit path the slice's own directory, then the "user-" prefix directory;
+    # after every unit path, the type's slice.d under each.
+    own = [directory / name for directory in paths for name in (f'{slice_name(uid)}.d', 'user-.slice.d')]
+    return own + [directory / 'slice.d' for directory in paths]
 
 
 def drop_ins(uid, paths):
@@ -169,7 +176,8 @@ def drop_ins(uid, paths):
     found = {}
     for directory in drop_in_dirs(uid, paths):
         for path in sorted(directory.glob('*.conf')):
-            found.setdefault(path.name, path)
+            if not path.is_dir():
+                found.setdefault(path.name, path)
     return found
 
 
@@ -376,9 +384,13 @@ def change(args):
         try:
             apply_boost(uid, values)
             write_state(uid, state)
-        except (RamError, OSError):
+        except (RamError, OSError) as error:
             stop_timer_quietly(state)
-            apply_boost(uid, old_state['boost'])
+            try:
+                apply_boost(uid, old_state['boost'])
+            except (RamError, OSError) as rollback:
+                raise RamError(f'{error}; putting the earlier caps back also failed ({rollback}). '
+                               'The earlier increase still ends on time.') from error
             raise
     else:
         try:

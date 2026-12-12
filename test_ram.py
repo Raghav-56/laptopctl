@@ -274,10 +274,24 @@ class RamCommands(unittest.TestCase):
         self.dropin('60-x.conf', '[Slice]\nTasksMax=100\n', 'etc-control', 'user-61111.slice.d')
         self.change('set', 'test-account', '10G')
         self.assertEqual(self.values['MemoryMax'], str(10 * G))
-        # A slice.d file with the boost's name, even in /etc/systemd/system.control, does not hide it.
+        # Under each unit path, user-.slice.d comes before the slice's own directory under later paths:
+        # /etc/systemd/system/user-.slice.d beats /usr/lib/systemd/system/user-61111.slice.d.
+        late = self.dropin('70-y.conf', '[Slice]\nMemoryHigh=1G\n', 'etc-system', 'user-.slice.d')
+        self.dropin('70-y.conf', '[Slice]\nTasksMax=100\n', 'usr-lib', 'user-61111.slice.d')
+        with self.assertRaisesRegex(ram.RamError, f'{re.escape(str(late))} sets MemoryHigh'):
+            self.change('set', 'test-account', '10G')
+        late.unlink()
+        # A directory named *.conf is not a drop-in.
+        (self.units['etc-system'] / 'user-.slice.d' / '80-dir.conf').mkdir()
+        # A slice.d file with the boost's name, even in /etc/systemd/system.control, does not hide it;
+        # a user-.slice.d file there does.
         self.dropin('90-laptopctl-ram.conf', '[Slice]\n', 'etc-control', 'slice.d')
         self.change('boost', 'test-account', '12G')
         self.assertEqual(self.values['MemoryMax'], str(12 * G))
+        ram.restore(61111, force=True)
+        hide = self.dropin('90-laptopctl-ram.conf', '[Slice]\n', 'etc-control', 'user-.slice.d')
+        with self.assertRaisesRegex(ram.RamError, f'{re.escape(str(hide))} hides laptopctl'):
+            self.change('boost', 'test-account', '12G')
 
     def test_set_reports_caps_that_systemd_did_not_save(self):
         """S49: on a read-only /etc, set-property changes the live slice and exits 0 without saving;
@@ -530,10 +544,12 @@ class RamParsing(unittest.TestCase):
         changes = (['set', 'x', '8G'], ['boost', 'x', '12G'], ['restore', 'x'])
         for value, chroot, offline in (('1', False, True), ('Yes', False, True), ('on', False, True),
                                        ('', True, True), ('0', True, False), ('', False, False),
-                                       ('ignore', True, False)):
+                                       ('ignore', True, False), ('in', False, True), ('in+ignore', False, True),
+                                       ('not-in', True, False)):
             with self.subTest(value=value, chroot=chroot):
-                ignore = {'SYSTEMD_IGNORE_CHROOT': '1'} if value == 'ignore' else {'SYSTEMD_IGNORE_CHROOT': ''}
-                value = '' if value == 'ignore' else value
+                ignore = {'SYSTEMD_IGNORE_CHROOT': '1' if 'ignore' in value else '',
+                          'SYSTEMD_IN_CHROOT': {'in': '1', 'in+ignore': '1', 'not-in': '0'}.get(value, '')}
+                value = '' if value in ('ignore', 'in', 'in+ignore', 'not-in') else value
                 stat = os.stat
                 def fake_stat(path, *args, **kwargs):
                     # PID 1's root is the host's /, unless this is a chroot.
@@ -553,7 +569,7 @@ class RamParsing(unittest.TestCase):
 
     def test_missing_proc_counts_as_a_chroot(self):
         """S53b: like systemd, a missing /proc means a chroot; a /proc that only denies access does not."""
-        with patch.dict(os.environ, {'SYSTEMD_OFFLINE': '', 'SYSTEMD_IGNORE_CHROOT': ''}):
+        with patch.dict(os.environ, {'SYSTEMD_OFFLINE': '', 'SYSTEMD_IGNORE_CHROOT': '', 'SYSTEMD_IN_CHROOT': ''}):
             with patch.object(ram.os, 'stat', side_effect=FileNotFoundError), \
                  patch.object(ram.Path, 'exists', return_value=False):
                 self.assertTrue(ram.systemctl_offline())
