@@ -176,7 +176,8 @@ def drop_ins(uid, paths):
     found = {}
     for directory in drop_in_dirs(uid, paths):
         for path in sorted(directory.glob('*.conf')):
-            if not path.is_dir():
+            # systemd skips directories and hidden files.
+            if not path.is_dir() and not path.name.startswith('.'):
                 found.setdefault(path.name, path)
     return found
 
