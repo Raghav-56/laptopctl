@@ -4,6 +4,7 @@ import contextlib
 import io
 import os
 import pathlib
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -32,14 +33,16 @@ class RamCommands(unittest.TestCase):
         self.calls = []
         self.fail_timer = False
         self.saves = True
-        self.dropins = []
-        self.patch('STATE_DIR', Path(self.temp.name))
-        self.patch('SAVED_DIR', Path(self.temp.name) / 'system.control')
-        self.patch('drop_in_paths', lambda _: [str(path) for path in self.dropins])
+        root = Path(self.temp.name)
+        # Stand-ins for systemd's unit paths, searched in this order.
+        self.units = {name: root / name for name in ('etc-control', 'run-control', 'etc-system', 'usr-lib')}
+        self.patch('STATE_DIR', root)
+        self.patch('SAVED_DIR', self.units['etc-control'])
+        self.patch('RUNTIME_DIR', self.units['run-control'])
+        self.patch('unit_paths', lambda: list(self.units.values()))
         self.patch('account_named', lambda _: types.SimpleNamespace(pw_uid=61111, pw_name='test-account'))
         self.patch('properties', lambda _: self.values.copy())
         self.patch('memory_info', lambda: {'MemTotal': 24 * G, 'SwapTotal': 8 * G})
-        self.patch('runtime_override', lambda _: Path(self.temp.name) / 'runtime.conf')
         self.patch('apply', self.apply)
         self.patch('command', self.command)
 
@@ -58,11 +61,10 @@ class RamCommands(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(f'# created via "systemctl set-property"\n[Slice]\n{key}={values[key]}\n')
 
-    def dropin(self, name, text):
-        path = Path(self.temp.name) / 'site' / name
-        path.parent.mkdir(exist_ok=True)
+    def dropin(self, name, text, unit_path='etc-system', directory='user-.slice.d'):
+        path = self.units[unit_path] / directory / name
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
-        self.dropins.append(path)
         return path
 
     def command(self, *args):
@@ -154,9 +156,7 @@ class RamCommands(unittest.TestCase):
         self.assertEqual(self.values['MemoryMax'], str(14 * G))
 
     def test_failed_boost_cleanup_keeps_new_timer(self):
-        """S39: if applying a boost and then its cleanup fail, the new timer is not stopped."""
-        self.change('boost', 'test-account', '12G')
-        self.calls.clear()
+        """S39: if applying a first boost and then its cleanup fail, the new timer is not stopped."""
         def command(*args):
             self.calls.append(args)
             if args[:2] == ('systemctl', 'daemon-reload'):
@@ -164,10 +164,11 @@ class RamCommands(unittest.TestCase):
             return 'loaded' if args[:2] == ('systemctl', 'show') else ''
         with patch.object(ram, 'command', command):
             with self.assertRaisesRegex(ram.RamError, 'did not finish'):
-                self.change('boost', 'test-account', '14G')
+                self.change('boost', 'test-account', '12G')
         new = ram.read_state(61111)
-        stopped = [c[2] for c in self.calls if c[:2] == ('systemctl', 'stop')]
-        self.assertNotIn(new['timer'] + '.timer', stopped)
+        self.assertIsNotNone(new)
+        self.assertIn(f'--unit={new["timer"]}', [a for c in self.calls if c[0] == 'systemd-run' for a in c])
+        self.assertFalse([c for c in self.calls if c[:2] == ('systemctl', 'stop')], self.calls)
         self.assertTrue(ram.restore(61111, new['token']))
         self.assertEqual(self.values['MemoryMax'], str(8 * G))
 
@@ -216,30 +217,49 @@ class RamCommands(unittest.TestCase):
         self.assertIsNone(ram.read_state(61111))
 
     def test_set_refuses_when_a_later_drop_in_would_win(self):
-        """S48: a site drop-in named after 50-MemoryMax.conf that sets a cap would replace the saved
-        cap at the next reload or reboot, so set changes nothing; earlier or unrelated drop-ins are fine."""
-        self.dropin('10-defaults.conf', '[Slice]\nMemoryMax=4G\nTasksMax=33%\n')
+        """S48: a drop-in named after 50-MemoryMax.conf that sets a cap would replace the saved cap at
+        the next reload or reboot, so set changes nothing. The files on disk count, whatever the
+        slice last loaded; names with spaces and a UTF-8 BOM count too. Earlier or unrelated files are fine."""
+        self.dropin('10-defaults.conf', '[Slice]\nMemoryMax=4G\nTasksMax=33%\n', 'usr-lib')
         self.dropin('60-tasks.conf', '[Slice]\nTasksMax=100\n# MemoryMax=1G\n[Unit]\nMemoryMax=1G\n')
-        site = self.dropin('60-site.conf', '[Unit]\nDescription=site\n\n[Slice]\n MemoryMax = 4G\n')
-        with self.assertRaisesRegex(ram.RamError, f'{site} \\(MemoryMax\\) would replace these caps at the next systemd reload or reboot'):
-            self.change('set', 'test-account', '10G')
-        self.assertEqual(self.applied, [])
-        self.assertFalse(ram.saved_file(61111, 'MemoryMax').exists())
-        self.dropins.remove(site)
+        self.dropin('50-MemoryMax.conf', '[Slice]\nMemoryMax=4G\n', 'run-control', 'user-61111.slice.d')
+        for name, text, directory in (
+                ('60-site.conf', '[Unit]\nDescription=site\n\n[Slice]\n MemoryMax = 4G\n', 'user-.slice.d'),
+                ('95-site limits.conf', '[Slice]\nMemoryHigh=3G\n', 'user-61111.slice.d'),
+                ('70-bom.conf', '\ufeff[Slice]\nMemorySwapMax=0\n', 'slice.d')):
+            with self.subTest(name=name):
+                site = self.dropin(name, text, directory=directory)
+                with self.assertRaisesRegex(ram.RamError, 'would override these caps after the next systemd reload or reboot: '
+                                            f'{re.escape(str(site))} sets Memory'):
+                    self.change('set', 'test-account', '10G')
+                self.assertEqual(self.applied, [])
+                self.assertFalse(ram.saved_file(61111, 'MemoryMax').exists())
+                site.unlink()
         self.change('set', 'test-account', '10G')
         self.assertEqual(self.values['MemoryMax'], str(10 * G))
 
-    def test_boost_refuses_only_drop_ins_named_after_its_own(self):
-        """S48b: a boost's 90-laptopctl-ram.conf loses only to drop-ins named after it."""
+    def test_boost_refuses_drop_ins_that_would_override_it(self):
+        """S48b: a boost's 90-laptopctl-ram.conf loses to drop-ins named after it, and to a file of
+        the same name under an earlier unit path, such as /etc/systemd/system.control."""
         self.dropin('60-site.conf', '[Slice]\nMemoryMax=4G\n')
-        late = self.dropin('95-site.conf', '[Slice]\nMemorySwapMax=1G\nMemoryHigh=3G\n')
-        with self.assertRaisesRegex(ram.RamError, '95-site.conf \\(MemoryHigh, MemorySwapMax\\) would replace these caps at the next systemd reload'):
-            self.change('boost', 'test-account', '12G')
-        self.assertEqual((self.applied, self.calls), ([], []))
-        self.assertIsNone(ram.read_state(61111))
-        self.dropins.remove(late)
+        for name, text, unit_path, directory, problem in (
+                ('95-site.conf', '[Slice]\nMemorySwapMax=1G\nMemoryHigh=3G\n', 'etc-system', 'user-.slice.d',
+                 'sets MemoryHigh, MemorySwapMax'),
+                ('90-laptopctl-ram.conf', '[Slice]\n', 'etc-control', 'user-61111.slice.d', 'hides laptopctl')):
+            with self.subTest(name=name):
+                site = self.dropin(name, text, unit_path, directory)
+                with self.assertRaisesRegex(ram.RamError, 'after the next systemd reload: '
+                                            f'{re.escape(str(site))} {problem}'):
+                    self.change('boost', 'test-account', '12G')
+                self.assertEqual((self.applied, self.calls), ([], []))
+                self.assertIsNone(ram.read_state(61111))
+                site.unlink()
         self.change('boost', 'test-account', '12G')
         self.assertEqual(self.values['MemoryMax'], str(12 * G))
+        # The boost's own file and saved 50-*.conf files do not block a renewal.
+        self.dropin('50-MemoryMax.conf', '[Slice]\nMemoryMax=8589934592\n', 'etc-control', 'user-61111.slice.d')
+        self.change('boost', 'test-account', '14G')
+        self.assertEqual(self.values['MemoryMax'], str(14 * G))
 
     def test_set_reports_caps_that_systemd_did_not_save(self):
         """S49: on a read-only /etc, set-property changes the live slice and exits 0 without saving;
@@ -255,22 +275,52 @@ class RamCommands(unittest.TestCase):
         self.assertIn('until the next reboot', str(caught.exception))
 
     def test_failed_renewal_keeps_the_earlier_boost(self):
-        """S50: when applying a renewal fails, the earlier boost stays in force with its state and timer."""
-        self.change('boost', 'test-account', '12G', '--high', '11G')
-        old = ram.read_state(61111)
-        apply = self.apply
-        def failing(uid, values, runtime):
-            if values['MemoryMax'] == 14 * G:
-                raise ram.RamError('Failed to set unit properties: Connection timed out')
-            apply(uid, values, runtime)
-        with patch.object(ram, 'apply', failing):
-            with self.assertRaisesRegex(ram.RamError, 'Connection timed out'):
-                self.change('boost', 'test-account', '14G')
-        self.assertEqual(ram.read_state(61111), old)
-        self.assertEqual((self.values['MemoryMax'], self.values['MemoryHigh']), (str(12 * G), str(11 * G)))
-        self.assertIn(f'MemoryMax={12 * G}', ram.runtime_override(61111).read_text())
-        self.assertTrue(ram.restore(61111, old['token']))
-        self.assertEqual(self.values['MemoryMax'], str(8 * G))
+        """S50: a renewal that fails or is interrupted at any step keeps the earlier boost in force,
+        with its state, so its own timer still ends it on time; the new timer is stopped."""
+        apply, write_state = self.apply, ram.write_state
+        def failing_apply(error):
+            def run(uid, values, runtime):
+                if values['MemoryMax'] == 14 * G:
+                    raise error
+                apply(uid, values, runtime)
+            return patch.object(ram, 'apply', run)
+        def no_space_for(token):
+            def run(uid, state):
+                if state['token'] == token:
+                    raise OSError(28, 'No space left on device')
+                write_state(uid, state)
+            return patch.object(ram, 'write_state', run)
+        timeout = ram.RamError('Failed to set unit properties: Connection timed out')
+        for case in ('apply fails', 'apply fails, no space to put the old state back',
+                     'no space for the new state', 'interrupted while applying'):
+            with self.subTest(case=case):
+                self.change('boost', 'test-account', '12G', '--high', '11G')
+                old = ram.read_state(61111)
+                self.calls.clear()
+                failures = {
+                    'apply fails': [failing_apply(timeout)],
+                    'apply fails, no space to put the old state back': [failing_apply(timeout), no_space_for(old['token'])],
+                    'no space for the new state': [patch.object(ram, 'write_state', side_effect=OSError(28, 'No space'))],
+                    'interrupted while applying': [failing_apply(KeyboardInterrupt())],
+                }[case]
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(patch.object(ram, 'command', self.logged()[1]))
+                    for failure in failures:
+                        stack.enter_context(failure)
+                    with self.assertRaises((ram.RamError, OSError, KeyboardInterrupt)):
+                        self.change('boost', 'test-account', '14G')
+                self.assertEqual(ram.read_state(61111), old)
+                self.assertFalse([c for c in self.calls if any(old['timer'] in str(arg) for arg in c)], self.calls)
+                if case != 'interrupted while applying':
+                    # An interruption can leave the new caps half applied; the earlier state and
+                    # timer above still bring the baseline back at the earlier deadline.
+                    self.assertEqual((self.values['MemoryMax'], self.values['MemoryHigh']), (str(12 * G), str(11 * G)))
+                    self.assertIn(f'MemoryMax={12 * G}', ram.runtime_override(61111).read_text())
+                    new_timer = next(a[len('--unit='):] for c in self.calls if c[0] == 'systemd-run' for a in c
+                                     if a.startswith('--unit='))
+                    self.assertIn(('systemctl', 'stop', new_timer + '.timer'), self.calls)
+                self.assertTrue(ram.restore(61111, old['token']))
+                self.assertEqual(self.values['MemoryMax'], str(8 * G))
 
     def test_manual_restore_checks_usage(self):
         """S51: restore refuses, changing nothing, when usage is above the previous RAM cap, unless
@@ -312,7 +362,7 @@ class RamCommands(unittest.TestCase):
                 with target, self.assertRaisesRegex(OSError, 'No space left'):
                     ram.write_state(61111, {'token': 'new'})
                 self.assertEqual(sorted(p.name for p in Path(self.temp.name).iterdir() if p.is_file()),
-                                 ['61111.json', 'runtime.conf'])
+                                 ['61111.json'])
                 self.assertEqual(ram.read_state(61111), old)
 
     def test_timer_failure_leaves_baseline_and_no_state(self):
@@ -465,11 +515,11 @@ class RamParsing(unittest.TestCase):
         self.assertEqual(run.call_args.kwargs['env']['SYSTEMD_OFFLINE'], '0')
 
 
-    def test_drop_in_paths_query(self):
-        """S48c: drop-ins come from the slice's DropInPaths, split on spaces."""
-        with patch.object(ram, 'command', return_value='/usr/lib/a.d/10-defaults.conf /etc/b.d/60-site.conf') as command:
-            self.assertEqual(ram.drop_in_paths(61111), ['/usr/lib/a.d/10-defaults.conf', '/etc/b.d/60-site.conf'])
-        command.assert_called_once_with('systemctl', 'show', 'user-61111.slice', '-p', 'DropInPaths', '--value')
+    def test_unit_paths_query(self):
+        """S48c: the unit paths come from systemd-analyze, in its order."""
+        with patch.object(ram, 'command', return_value='/etc/systemd/system.control\n/usr/lib/systemd/system\n') as command:
+            self.assertEqual(ram.unit_paths(), [Path('/etc/systemd/system.control'), Path('/usr/lib/systemd/system')])
+        command.assert_called_once_with('systemd-analyze', 'unit-paths')
 
     def main(self, argv, euid=1000):
         out, err = io.StringIO(), io.StringIO()
