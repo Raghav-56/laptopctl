@@ -68,7 +68,7 @@ laptopctl storage remove USER
 laptopctl ram [status [USER]]
 laptopctl ram set USER RAM_CAP [--high SIZE] [--swap SIZE]
 laptopctl ram boost USER RAM_CAP [--high SIZE] [--swap SIZE] [--for DURATION]
-laptopctl ram restore USER
+laptopctl ram restore USER [--force]
 ```
 
 Short aliases are available for the command groups (`g`, `r`, `bl`, `b`, `s`, and `k`). Run `laptopctl --help` for examples and all options.
@@ -123,7 +123,7 @@ Grant a two-hour increase:
 laptopctl ram boost USER 12G --high 10G --swap 3G --for 2h
 ```
 
-A systemd timer restores the previous caps even if you close your terminal. Durations accept seconds, minutes, hours, or days, such as `30s`, `30m`, `2h`, or `1d`. Without `--for`, the increase lasts one hour. Reboot clears temporary changes and restores the saved limits. A second boost replaces the previous deadline and retains the original restoration values.
+A systemd timer restores the previous caps even if you close your terminal. Durations accept seconds, minutes, hours, or days, such as `30s`, `30m`, `2h`, or `1d`. Without `--for`, the increase lasts one hour. Reboot clears temporary changes and restores the saved limits. A second boost replaces the previous deadline and retains the original restoration values. If the second boost fails, the first one stays in place with its own deadline.
 
 End the increase early:
 
@@ -131,7 +131,9 @@ End the increase early:
 laptopctl ram restore USER
 ```
 
-`ram set` refuses while a temporary increase is active for that account. Let the increase end, or run `laptopctl ram restore USER`, then save the caps. The tool rejects caps below current memory use unless you pass `--force`, because lowering a hard cap can terminate processes. Check usage before restoring a lower limit, including before a timed increase expires.
+`ram set` refuses while a temporary increase is active for that account. Let the increase end, or run `laptopctl ram restore USER`, then save the caps. The tool rejects caps below current memory use unless you pass `--force`, because lowering a hard cap can terminate processes. `ram restore` makes the same check against the previous RAM cap. A timed increase does not check: when it expires, the previous caps return even if the account uses more, so check usage before then.
+
+`ram set` saves each cap in `/etc/systemd/system.control/user-UID.slice.d/50-<property>.conf`. It reports an error if systemd changed the live caps but did not write those files, for example because `/etc` is read-only. Those caps then last only until the next reboot or systemd reload. systemd reads a slice's drop-in files in file-name order, and the last value wins. `ram set` and `ram boost` refuse to change anything if another drop-in, such as `/etc/systemd/system/user-.slice.d/60-memory.conf`, sorts after laptopctl's file and sets the same cap. `systemctl show user-UID.slice -p DropInPaths` lists those files.
 
 Changes require `sudo`; status does not. Timers and temporary state are kept under systemd and `/run/laptopctl-ram`. Existing caps do not change when you install the extension.
 

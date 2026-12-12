@@ -18,6 +18,9 @@ import uuid
 
 INSTALL_PATH = Path('/usr/local/libexec/laptopctl-ram')
 STATE_DIR = Path('/run/laptopctl-ram')
+# Where "systemctl set-property" without --runtime saves a cap: 50-<property>.conf.
+SAVED_DIR = Path('/etc/systemd/system.control')
+BOOST_FILE = '90-laptopctl-ram.conf'
 LIMITS = ('MemoryHigh', 'MemoryMax', 'MemorySwapMax')
 COMMAND_TIMEOUT = 120
 
@@ -28,8 +31,10 @@ class RamError(Exception):
 
 def command(*args):
     try:
+        # SYSTEMD_OFFLINE=1, or a chroot, makes systemctl skip set-property and
+        # daemon-reload and still exit 0; 0 makes it talk to the manager.
         result = subprocess.run(args, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                timeout=COMMAND_TIMEOUT)
+                                timeout=COMMAND_TIMEOUT, env={**os.environ, 'SYSTEMD_OFFLINE': '0'})
     except subprocess.TimeoutExpired:
         raise RamError(f'{args[0]} did not finish within {COMMAND_TIMEOUT} seconds') from None
     if result.returncode:
@@ -116,7 +121,63 @@ def apply(uid, values, runtime):
 
 
 def runtime_override(uid):
-    return Path('/run/systemd/system.control') / f'{slice_name(uid)}.d' / '90-laptopctl-ram.conf'
+    return Path('/run/systemd/system.control') / f'{slice_name(uid)}.d' / BOOST_FILE
+
+
+def saved_file(uid, key):
+    return SAVED_DIR / f'{slice_name(uid)}.d' / f'50-{key}.conf'
+
+
+def drop_in_paths(uid):
+    return command('systemctl', 'show', slice_name(uid), '-p', 'DropInPaths', '--value').split()
+
+
+def limits_set_in(path):
+    keys, section = set(), None
+    try:
+        text = Path(path).read_text()
+    except FileNotFoundError:
+        return keys
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith('['):
+            section = line
+        elif section == '[Slice]' and '=' in line and not line.startswith(('#', ';')):
+            key = line.split('=', 1)[0].strip()
+            if key in LIMITS:
+                keys.add(key)
+    return keys
+
+
+def check_no_later_drop_ins(uid, ours, when):
+    # systemd reads drop-ins in file-name order and the last one wins, so a
+    # file named after ours that sets the same cap replaces ours at the next
+    # reload. A file with our name in another directory is either hidden by
+    # ours or, for a boost, would need a laptopctl file name in /etc.
+    later = []
+    for path in drop_in_paths(uid):
+        keys = sorted(key for key in limits_set_in(path) if Path(path).name > ours(key))
+        if keys:
+            later.append(f'{path} ({", ".join(keys)})')
+    if later:
+        raise RamError(f'{"; ".join(later)} would replace these caps {when}. '
+                       'Change or remove that setting first. Nothing was changed.')
+
+
+def check_saved(uid, values):
+    # systemd applies set-property to the running slice and exits 0 even when
+    # it cannot write the drop-in (for example on a read-only /etc).
+    unsaved = []
+    for key in LIMITS:
+        try:
+            lines = saved_file(uid, key).read_text().splitlines()
+        except FileNotFoundError:
+            lines = []
+        if f'{key}={values[key]}' not in lines:
+            unsaved.append(str(saved_file(uid, key)))
+    if unsaved:
+        raise RamError(f'the new caps are in effect but were not saved to {", ".join(unsaved)} '
+                       '(is /etc read-only?). They last until the next reboot or systemd reload.')
 
 
 def apply_boost(uid, values):
@@ -140,13 +201,14 @@ def read_state(uid):
 
 
 def write_state(uid, state):
-    with tempfile.NamedTemporaryFile(mode='w', dir=STATE_DIR, delete=False) as stream:
-        temporary = Path(stream.name)
-        json.dump(state, stream)
-        stream.flush()
-        os.fsync(stream.fileno())
-        os.fchmod(stream.fileno(), 0o644)
+    stream = tempfile.NamedTemporaryFile(mode='w', dir=STATE_DIR, delete=False)
+    temporary = Path(stream.name)
     try:
+        with stream:
+            json.dump(state, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.fchmod(stream.fileno(), 0o644)
         temporary.replace(state_file(uid))
     finally:
         temporary.unlink(missing_ok=True)
@@ -186,10 +248,15 @@ def schedule_retry(uid, token, delay=60):
             '_expire', str(uid), token)
 
 
-def restore(uid, token=None):
+def restore(uid, token=None, force=True):
     state = read_state(uid)
     if state is None or token is not None and state['token'] != token:
         return False
+    cap = state['baseline']['MemoryMax']
+    usage = properties(uid).get('MemoryCurrent', '[not set]') if not force and cap != 'infinity' else '[not set]'
+    if usage != '[not set]' and int(usage) > int(cap):
+        raise RamError(f'{state["user"]} uses {human(usage)}, more than the previous RAM cap of {human(cap)}. '
+                       'Finish the job first, or use --force to allow process termination.')
     runtime_override(uid).unlink(missing_ok=True)
     command('systemctl', 'daemon-reload')
     apply(uid, state['baseline'], runtime=True)
@@ -234,9 +301,12 @@ def change(args):
     values = validate_limits(args, current)
     baseline = old_state['baseline'] if old_state else {key: current[key] for key in LIMITS}
     if args.action == 'set':
+        check_no_later_drop_ins(uid, lambda key: saved_file(uid, key).name, 'at the next systemd reload or reboot')
         apply(uid, values, runtime=False)
+        check_saved(uid, values)
         print(f'Saved caps for {account.pw_name}. They persist after reboot.')
         return
+    check_no_later_drop_ins(uid, lambda key: BOOST_FILE, 'at the next systemd reload')
     token = uuid.uuid4().hex
     state = {'user': account.pw_name, 'uid': uid, 'token': token,
              'timer': f'laptopctl-ram-{uid}-{token[:8]}', 'baseline': baseline,
@@ -257,8 +327,15 @@ def change(args):
     try:
         apply_boost(uid, values)
     except (RamError, OSError):
-        # The new timer stays until the baseline is back, so a cleanup that
+        # The new timer stays until the old caps are back, so a cleanup that
         # fails here is still undone when the timer fires.
+        if old_state and 'boost' in old_state:
+            # A failed renewal keeps the earlier boost: its state goes back
+            # first, so its own timer, still registered, ends it on time.
+            write_state(uid, old_state)
+            stop_timer_quietly(state)
+            apply_boost(uid, old_state['boost'])
+            raise
         runtime_override(uid).unlink(missing_ok=True)
         command('systemctl', 'daemon-reload')
         apply(uid, baseline, runtime=True)
@@ -305,6 +382,7 @@ def parser():
             sub.add_argument('--for', dest='duration', type=duration, default=3600, metavar='DURATION', help='30m, 2h, or 1d; default 1h')
     reset = actions.add_parser('restore', help='end a temporary change and restore the previous caps')
     reset.add_argument('user')
+    reset.add_argument('--force', action='store_true', help='restore even if current usage is above the previous RAM cap')
     return result
 
 
@@ -343,7 +421,7 @@ def main(argv=None):
         with locked():
             if args.action == 'restore':
                 uid = account_named(args.user).pw_uid
-                if not restore(uid):
+                if not restore(uid, force=args.force):
                     raise RamError(f'{args.user} has no temporary change to restore')
                 print(f'Restored previous caps for {args.user}.')
             else:

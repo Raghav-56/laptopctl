@@ -31,7 +31,11 @@ class RamCommands(unittest.TestCase):
         self.applied = []
         self.calls = []
         self.fail_timer = False
+        self.saves = True
+        self.dropins = []
         self.patch('STATE_DIR', Path(self.temp.name))
+        self.patch('SAVED_DIR', Path(self.temp.name) / 'system.control')
+        self.patch('drop_in_paths', lambda _: [str(path) for path in self.dropins])
         self.patch('account_named', lambda _: types.SimpleNamespace(pw_uid=61111, pw_name='test-account'))
         self.patch('properties', lambda _: self.values.copy())
         self.patch('memory_info', lambda: {'MemTotal': 24 * G, 'SwapTotal': 8 * G})
@@ -47,6 +51,19 @@ class RamCommands(unittest.TestCase):
     def apply(self, uid, values, runtime):
         self.values.update({key: str(value) for key, value in values.items()})
         self.applied.append((values.copy(), runtime))
+        if not runtime and self.saves:
+            # Like systemd: one 50-<property>.conf per cap in the persistent control directory.
+            for key in ram.LIMITS:
+                path = ram.saved_file(uid, key)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(f'# created via "systemctl set-property"\n[Slice]\n{key}={values[key]}\n')
+
+    def dropin(self, name, text):
+        path = Path(self.temp.name) / 'site' / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(text)
+        self.dropins.append(path)
+        return path
 
     def command(self, *args):
         self.calls.append(args)
@@ -198,6 +215,106 @@ class RamCommands(unittest.TestCase):
         self.assertGreater(stops[0], last_apply, self.calls)
         self.assertIsNone(ram.read_state(61111))
 
+    def test_set_refuses_when_a_later_drop_in_would_win(self):
+        """S48: a site drop-in named after 50-MemoryMax.conf that sets a cap would replace the saved
+        cap at the next reload or reboot, so set changes nothing; earlier or unrelated drop-ins are fine."""
+        self.dropin('10-defaults.conf', '[Slice]\nMemoryMax=4G\nTasksMax=33%\n')
+        self.dropin('60-tasks.conf', '[Slice]\nTasksMax=100\n# MemoryMax=1G\n[Unit]\nMemoryMax=1G\n')
+        site = self.dropin('60-site.conf', '[Unit]\nDescription=site\n\n[Slice]\n MemoryMax = 4G\n')
+        with self.assertRaisesRegex(ram.RamError, f'{site} \\(MemoryMax\\) would replace these caps at the next systemd reload or reboot'):
+            self.change('set', 'test-account', '10G')
+        self.assertEqual(self.applied, [])
+        self.assertFalse(ram.saved_file(61111, 'MemoryMax').exists())
+        self.dropins.remove(site)
+        self.change('set', 'test-account', '10G')
+        self.assertEqual(self.values['MemoryMax'], str(10 * G))
+
+    def test_boost_refuses_only_drop_ins_named_after_its_own(self):
+        """S48b: a boost's 90-laptopctl-ram.conf loses only to drop-ins named after it."""
+        self.dropin('60-site.conf', '[Slice]\nMemoryMax=4G\n')
+        late = self.dropin('95-site.conf', '[Slice]\nMemorySwapMax=1G\nMemoryHigh=3G\n')
+        with self.assertRaisesRegex(ram.RamError, '95-site.conf \\(MemoryHigh, MemorySwapMax\\) would replace these caps at the next systemd reload'):
+            self.change('boost', 'test-account', '12G')
+        self.assertEqual((self.applied, self.calls), ([], []))
+        self.assertIsNone(ram.read_state(61111))
+        self.dropins.remove(late)
+        self.change('boost', 'test-account', '12G')
+        self.assertEqual(self.values['MemoryMax'], str(12 * G))
+
+    def test_set_reports_caps_that_systemd_did_not_save(self):
+        """S49: on a read-only /etc, set-property changes the live slice and exits 0 without saving;
+        set must say the caps were not saved, including when an older saved file is left behind."""
+        self.saves = False
+        with self.assertRaisesRegex(ram.RamError, 'in effect but were not saved to .*50-MemoryHigh.conf.*read-only'):
+            self.change('set', 'test-account', '10G')
+        self.saves = True
+        self.change('set', 'test-account', '9G')
+        self.saves = False
+        with self.assertRaisesRegex(ram.RamError, 'not saved to .*50-MemoryMax.conf') as caught:
+            self.change('set', 'test-account', '10G')
+        self.assertIn('until the next reboot', str(caught.exception))
+
+    def test_failed_renewal_keeps_the_earlier_boost(self):
+        """S50: when applying a renewal fails, the earlier boost stays in force with its state and timer."""
+        self.change('boost', 'test-account', '12G', '--high', '11G')
+        old = ram.read_state(61111)
+        apply = self.apply
+        def failing(uid, values, runtime):
+            if values['MemoryMax'] == 14 * G:
+                raise ram.RamError('Failed to set unit properties: Connection timed out')
+            apply(uid, values, runtime)
+        with patch.object(ram, 'apply', failing):
+            with self.assertRaisesRegex(ram.RamError, 'Connection timed out'):
+                self.change('boost', 'test-account', '14G')
+        self.assertEqual(ram.read_state(61111), old)
+        self.assertEqual((self.values['MemoryMax'], self.values['MemoryHigh']), (str(12 * G), str(11 * G)))
+        self.assertIn(f'MemoryMax={12 * G}', ram.runtime_override(61111).read_text())
+        self.assertTrue(ram.restore(61111, old['token']))
+        self.assertEqual(self.values['MemoryMax'], str(8 * G))
+
+    def test_manual_restore_checks_usage(self):
+        """S51: restore refuses, changing nothing, when usage is above the previous RAM cap, unless
+        --force; the boost's own timer still restores at expiry."""
+        self.change('boost', 'test-account', '12G')
+        state = ram.read_state(61111)
+        self.values['MemoryCurrent'] = str(10 * G)
+        self.applied.clear()
+        self.calls.clear()
+        with self.assertRaisesRegex(ram.RamError, 'uses 10.0G, more than the previous RAM cap of 8.0G.*--force'):
+            ram.restore(61111, force=False)
+        self.assertEqual((self.applied, self.calls), ([], []))
+        self.assertEqual(ram.read_state(61111), state)
+        self.assertTrue(ram.runtime_override(61111).exists())
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(ram.os, 'geteuid', return_value=0), patch.object(ram, 'locked', contextlib.nullcontext), \
+             patch.object(ram, 'show', lambda user: None), redirect_stdout(out), redirect_stderr(err):
+            self.assertEqual(ram.main(['restore', 'test-account']), 1)
+            self.assertIn('more than the previous RAM cap', err.getvalue())
+            self.assertEqual(ram.main(['restore', 'test-account', '--force']), 0)
+        self.assertIsNone(ram.read_state(61111))
+        self.assertEqual(self.values['MemoryMax'], str(8 * G))
+        self.change('boost', 'test-account', '12G')
+        self.values['MemoryCurrent'] = str(10 * G)
+        self.assertTrue(ram.restore(61111, ram.read_state(61111)['token']))
+        self.values['MemoryCurrent'] = str(7 * G)
+        self.change('boost', 'test-account', '12G')
+        self.assertTrue(ram.restore(61111, force=False))
+
+    def test_failed_state_write_leaves_no_temporary_file(self):
+        """S52: a state write that fails part way removes its temporary file and keeps the old state."""
+        self.change('boost', 'test-account', '12G')
+        old = ram.read_state(61111)
+        for step in ('dump', 'fsync'):
+            with self.subTest(step=step):
+                error = OSError(28, 'No space left on device')
+                target = patch.object(ram.json, 'dump', side_effect=error) if step == 'dump' else \
+                    patch.object(ram.os, 'fsync', side_effect=error)
+                with target, self.assertRaisesRegex(OSError, 'No space left'):
+                    ram.write_state(61111, {'token': 'new'})
+                self.assertEqual(sorted(p.name for p in Path(self.temp.name).iterdir() if p.is_file()),
+                                 ['61111.json', 'runtime.conf'])
+                self.assertEqual(ram.read_state(61111), old)
+
     def test_timer_failure_leaves_baseline_and_no_state(self):
         self.fail_timer = True
         with self.assertRaisesRegex(ram.RamError, 'timer unavailable'):
@@ -338,6 +455,21 @@ class RamParsing(unittest.TestCase):
         with self.assertRaises(ram.RamError) as caught:
             self.run_command(1, '  Access denied\n')
         self.assertEqual(str(caught.exception), 'Access denied')
+
+    def test_command_runs_systemctl_online(self):
+        """S53: SYSTEMD_OFFLINE=1 in the environment would make systemctl skip changes and exit 0."""
+        result = subprocess.CompletedProcess(['systemctl'], 0, '', '')
+        with patch.dict(os.environ, {'SYSTEMD_OFFLINE': '1'}), \
+             patch.object(ram.subprocess, 'run', return_value=result) as run:
+            ram.command('systemctl', 'daemon-reload')
+        self.assertEqual(run.call_args.kwargs['env']['SYSTEMD_OFFLINE'], '0')
+
+
+    def test_drop_in_paths_query(self):
+        """S48c: drop-ins come from the slice's DropInPaths, split on spaces."""
+        with patch.object(ram, 'command', return_value='/usr/lib/a.d/10-defaults.conf /etc/b.d/60-site.conf') as command:
+            self.assertEqual(ram.drop_in_paths(61111), ['/usr/lib/a.d/10-defaults.conf', '/etc/b.d/60-site.conf'])
+        command.assert_called_once_with('systemctl', 'show', 'user-61111.slice', '-p', 'DropInPaths', '--value')
 
     def main(self, argv, euid=1000):
         out, err = io.StringIO(), io.StringIO()
