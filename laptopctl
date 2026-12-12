@@ -4,11 +4,6 @@
 # at a fixture tree; controls that write to /sys always use the real paths.
 HOST_ROOT=${LAPTOPCTL_HOST_ROOT:-}
 
-# With SYSTEMD_OFFLINE=1, or in a chroot, systemctl skips commands such as
-# is-active, start and stop, and exits 0 without asking the manager. 0 makes
-# every systemctl here ask the manager.
-export SYSTEMD_OFFLINE=0
-
 # Run a read-only query with a time limit so a wedged daemon cannot hang status.
 probe() {
     local limit=${LAPTOPCTL_PROBE_TIMEOUT:-5}
@@ -18,6 +13,22 @@ probe() {
     else
         "$@"
     fi
+}
+
+# systemctl reads SYSTEMD_OFFLINE as a boolean. When it is true, systemctl
+# skips commands such as is-active, start and stop and exits 0 without asking
+# the service manager. sudo drops the variable, so it matters for the user-level
+# KRdp commands only.
+systemd_offline() {
+    case "${SYSTEMD_OFFLINE,,}" in
+        1|yes|y|true|t|on) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+offline_refusal() {
+    printf 'SYSTEMD_OFFLINE is set, so systemctl skips user service commands and cannot show or change KRdp.\n' >&2
+    printf 'Unset SYSTEMD_OFFLINE and try again.\n' >&2
 }
 
 timed_out() {
@@ -63,12 +74,20 @@ rdp_backend() {
             # so the caller's SYSTEMD_LOG_* settings can neither bury the answer
             # in debug lines nor drop or colour systemd 249's message.
             local query answer result definite=1
+            if systemd_offline; then
+                echo unknown
+                return
+            fi
             for query in is-enabled is-active; do
                 answer=$(SYSTEMD_LOG_LEVEL=err SYSTEMD_LOG_TARGET=console SYSTEMD_LOG_COLOR=0 probe systemctl --user "$query" app-org.kde.krdpserver.service 2>&1)
                 result=$?
-                if [ "$result" -eq 0 ]; then
+                # A skipped query (systemctl running offline, as in a chroot) also
+                # exits 0, but prints no state word: that is no answer.
+                if [ "$result" -eq 0 ] && [[ $answer =~ ^[a-z-]+$ ]]; then
                     echo krdp
                     return
+                elif [ "$result" -eq 0 ]; then
+                    definite=0
                 elif timed_out "$result" ||
                      ! [[ $answer =~ ^[a-z-]+$ || $answer == *"Failed to get unit file state for app-org.kde.krdpserver.service: No such file or directory" ]]; then
                     definite=0
@@ -81,6 +100,10 @@ rdp_backend() {
 }
 
 no_user_manager() {
+    if systemd_offline; then
+        offline_refusal
+        return
+    fi
     printf 'KRdp state is unknown: the user service manager did not give a clear answer.\n' >&2
     printf 'Run this from the desktop account'"'"'s login session, or set LAPTOPCTL_RDP_BACKEND=xrdp to use xrdp.\n' >&2
 }
@@ -112,9 +135,16 @@ rdp_change() {
         no_user_manager
         return 1
     elif [ "$backend" = krdp ]; then
+        if systemd_offline; then
+            offline_refusal
+            return 1
+        fi
         if [ "$1" = start ]; then
-            probe systemctl --user is-active --quiet plasma-core.target
-            local kde=$?
+            local answer kde
+            answer=$(probe systemctl --user is-active plasma-core.target 2>/dev/null)
+            kde=$?
+            # Exit 0 counts only with the word "active": a skipped query prints nothing.
+            [ "$kde" -eq 0 ] && [ "$answer" != active ] && kde=1
             if timed_out "$kde"; then
                 printf 'The user service manager did not answer in time, so it is unknown whether KDE is running.\n' >&2
                 return 1
