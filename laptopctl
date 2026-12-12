@@ -496,7 +496,7 @@ Usage:
   laptopctl ram [status [USER]]
   laptopctl ram set USER RAM_CAP [--high SIZE] [--swap SIZE]
   laptopctl ram boost USER RAM_CAP [--high SIZE] [--swap SIZE] [--for 2h]
-  laptopctl ram restore USER
+  laptopctl ram restore USER [--force]
 
 Desktop controls:
   gui          Controls the configured system display manager (SDDM, LightDM, etc.)
