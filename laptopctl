@@ -15,6 +15,23 @@ probe() {
     fi
 }
 
+# systemctl reads SYSTEMD_OFFLINE as a boolean. When it is true, systemctl
+# skips commands such as is-active, show, status, start and stop and exits 0
+# without asking the service manager. sudo drops the variable, so the root
+# start and stop commands still act. Skipped status queries show "unknown" or
+# nothing; the user-level KRdp commands refuse.
+systemd_offline() {
+    case "${SYSTEMD_OFFLINE,,}" in
+        1|yes|y|true|t|on) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+offline_refusal() {
+    printf 'SYSTEMD_OFFLINE is set, so systemctl skips user service commands and cannot show or change KRdp.\n' >&2
+    printf 'Unset SYSTEMD_OFFLINE and try again.\n' >&2
+}
+
 timed_out() {
     [ "$1" -eq 124 ] || [ "$1" -eq 137 ]
 }
@@ -58,12 +75,20 @@ rdp_backend() {
             # so the caller's SYSTEMD_LOG_* settings can neither bury the answer
             # in debug lines nor drop or colour systemd 249's message.
             local query answer result definite=1
+            if systemd_offline; then
+                echo unknown
+                return
+            fi
             for query in is-enabled is-active; do
                 answer=$(SYSTEMD_LOG_LEVEL=err SYSTEMD_LOG_TARGET=console SYSTEMD_LOG_COLOR=0 probe systemctl --user "$query" app-org.kde.krdpserver.service 2>&1)
                 result=$?
-                if [ "$result" -eq 0 ]; then
+                # A skipped query (systemctl running offline, as in a chroot) also
+                # exits 0, but prints no state word: that is no answer.
+                if [ "$result" -eq 0 ] && [[ $answer =~ ^[a-z-]+$ ]]; then
                     echo krdp
                     return
+                elif [ "$result" -eq 0 ]; then
+                    definite=0
                 elif timed_out "$result" ||
                      ! [[ $answer =~ ^[a-z-]+$ || $answer == *"Failed to get unit file state for app-org.kde.krdpserver.service: No such file or directory" ]]; then
                     definite=0
@@ -76,6 +101,10 @@ rdp_backend() {
 }
 
 no_user_manager() {
+    if systemd_offline; then
+        offline_refusal
+        return
+    fi
     printf 'KRdp state is unknown: the user service manager did not give a clear answer.\n' >&2
     printf 'Run this from the desktop account'"'"'s login session, or set LAPTOPCTL_RDP_BACKEND=xrdp to use xrdp.\n' >&2
 }
@@ -107,10 +136,19 @@ rdp_change() {
         no_user_manager
         return 1
     elif [ "$backend" = krdp ]; then
+        if systemd_offline; then
+            offline_refusal
+            return 1
+        fi
         if [ "$1" = start ]; then
-            probe systemctl --user is-active --quiet plasma-core.target
-            local kde=$?
-            if timed_out "$kde"; then
+            local answer kde
+            answer=$(probe systemctl --user is-active plasma-core.target 2>/dev/null)
+            kde=$?
+            if [ "$kde" -eq 0 ] && [ "$answer" != active ]; then
+                # A query systemctl skipped (running offline) exits 0 and prints nothing.
+                printf 'Cannot tell whether KDE is running: systemctl skipped the query (is it running offline?).\n' >&2
+                return 1
+            elif timed_out "$kde"; then
                 printf 'The user service manager did not answer in time, so it is unknown whether KDE is running.\n' >&2
                 return 1
             elif [ "$kde" -eq 3 ] || [ "$kde" -eq 4 ]; then
@@ -194,7 +232,14 @@ disk_status() {
 }
 
 uptime_status() {
-    uptime_text=$(uptime -p 2>/dev/null || echo "unavailable")
+    local uptime_text load_text result
+    uptime_text=$(probe uptime -p 2>/dev/null)
+    result=$?
+    if timed_out "$result"; then
+        uptime_text="unavailable (timed out)"
+    elif [ "$result" -ne 0 ] || [ -z "$uptime_text" ]; then
+        uptime_text="unavailable"
+    fi
     load_text=$(awk 'NR == 1 && $3 != "" { printf "%s, %s, %s", $1, $2, $3 }' "$HOST_ROOT/proc/loadavg" 2>/dev/null)
     if [ -n "$load_text" ]; then
         printf "%s | load %s\n" "$uptime_text" "$load_text"
