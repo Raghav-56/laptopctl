@@ -33,15 +33,31 @@ class RamError(Exception):
 
 def command(*args):
     try:
-        # SYSTEMD_OFFLINE=1, or a chroot, makes systemctl skip set-property and
-        # daemon-reload and still exit 0; 0 makes it talk to the manager.
         result = subprocess.run(args, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                timeout=COMMAND_TIMEOUT, env={**os.environ, 'SYSTEMD_OFFLINE': '0'})
+                                timeout=COMMAND_TIMEOUT)
     except subprocess.TimeoutExpired:
         raise RamError(f'{args[0]} did not finish within {COMMAND_TIMEOUT} seconds') from None
     if result.returncode:
         raise RamError(result.stderr.strip() or f'{args[0]} exited with status {result.returncode}')
     return result.stdout.strip()
+
+
+def systemctl_offline():
+    # Offline, systemctl skips set-property, daemon-reload and stop and exits 0.
+    # It is offline when SYSTEMD_OFFLINE is true, or, unless the variable is
+    # false, when / is not PID 1's root (a chroot), as systemd decides it.
+    value = os.environ.get('SYSTEMD_OFFLINE', '').lower()
+    if value in ('1', 'yes', 'y', 'true', 't', 'on'):
+        return True
+    if value in ('0', 'no', 'n', 'false', 'f', 'off'):
+        return False
+    if os.environ.get('SYSTEMD_IGNORE_CHROOT', '').lower() in ('1', 'yes', 'y', 'true', 't', 'on'):
+        return False
+    try:
+        ours, init = os.stat('/'), os.stat('/proc/1/root')
+    except OSError:
+        return False
+    return (ours.st_dev, ours.st_ino) != (init.st_dev, init.st_ino)
 
 
 def memory_info():
@@ -445,6 +461,9 @@ def main(argv=None):
             if Path(__file__).resolve() != INSTALL_PATH:
                 raise RamError(f'install the RAM helper at {INSTALL_PATH} before changing limits')
             os.execvp('sudo', ['sudo', '--', str(INSTALL_PATH), *argv])
+        if systemctl_offline():
+            raise RamError('systemctl is running offline (SYSTEMD_OFFLINE is set, or this is a chroot) '
+                           'and would skip these changes. Nothing was changed.')
         with locked():
             if args.action == 'restore':
                 uid = account_named(args.user).pw_uid

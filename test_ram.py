@@ -506,14 +506,32 @@ class RamParsing(unittest.TestCase):
             self.run_command(1, '  Access denied\n')
         self.assertEqual(str(caught.exception), 'Access denied')
 
-    def test_command_runs_systemctl_online(self):
-        """S53: SYSTEMD_OFFLINE=1 in the environment would make systemctl skip changes and exit 0."""
-        result = subprocess.CompletedProcess(['systemctl'], 0, '', '')
-        with patch.dict(os.environ, {'SYSTEMD_OFFLINE': '1'}), \
-             patch.object(ram.subprocess, 'run', return_value=result) as run:
-            ram.command('systemctl', 'daemon-reload')
-        self.assertEqual(run.call_args.kwargs['env']['SYSTEMD_OFFLINE'], '0')
-
+    def test_changes_refuse_when_systemctl_is_offline(self):
+        """S53: offline, systemctl skips set-property and daemon-reload and exits 0, so set, boost and
+        restore refuse before changing anything. systemd's boolean spellings and chroot rule apply."""
+        changes = (['set', 'x', '8G'], ['boost', 'x', '12G'], ['restore', 'x'])
+        for value, chroot, offline in (('1', False, True), ('Yes', False, True), ('on', False, True),
+                                       ('', True, True), ('0', True, False), ('', False, False),
+                                       ('ignore', True, False)):
+            with self.subTest(value=value, chroot=chroot):
+                ignore = {'SYSTEMD_IGNORE_CHROOT': '1'} if value == 'ignore' else {'SYSTEMD_IGNORE_CHROOT': ''}
+                value = '' if value == 'ignore' else value
+                stat = os.stat
+                def fake_stat(path, *args, **kwargs):
+                    # PID 1's root is the host's /, unless this is a chroot.
+                    result = stat('/' if path == '/proc/1/root' else path, *args, **kwargs)
+                    if chroot and path == '/proc/1/root':
+                        return os.stat_result((result.st_mode, result.st_ino + 1, *tuple(result)[2:]))
+                    return result
+                with patch.dict(os.environ, {'SYSTEMD_OFFLINE': value, **ignore}), patch.object(ram.os, 'stat', fake_stat):
+                    self.assertEqual(ram.systemctl_offline(), offline)
+                    if offline:
+                        for argv in changes:
+                            with patch.object(ram, 'locked', side_effect=AssertionError('must not change anything')):
+                                code, _, err = self.main(argv, euid=0)
+                            self.assertEqual(code, 1, argv)
+                            self.assertIn('running offline', err)
+                            self.assertIn('Nothing was changed', err)
 
     def test_unit_paths_query(self):
         """S48c: the unit paths come from systemd-analyze, in its order."""
