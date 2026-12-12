@@ -390,6 +390,16 @@ class SysfsStatus(StatusBase):
         self.fake('uptime', 'exit 1\n')
         self.assertEqual(self.status_line('Uptime:'), 'Uptime:    unavailable')
 
+    def test_uptime_hang_is_bounded(self):
+        """S54: a hung uptime times out in status and --all instead of hanging them."""
+        self.fake('uptime', HANG)
+        self.put('proc/loadavg', '0.10 0.20 0.30 1/200 123\n')
+        for args, prefix in ((('status',), 'Uptime:'), (('--all',), 'Uptime/load:')):
+            with self.subTest(args=args):
+                line = self.status_line(prefix, *args)
+                self.assertLess(self.elapsed, 10)
+                self.assertEqual(line.split(None, 1)[1], 'unavailable (timed out) | load 0.10, 0.20, 0.30')
+
 
 class MemoryAndDisk(StatusBase):
     def free_output(self, text):
@@ -575,14 +585,16 @@ esac
   *) exit 0 ;;
 esac
 ''')
+        base = dict(self.env)
         for setting in ({}, {'SYSTEMD_LOG_TARGET': 'null'}, {'SYSTEMD_LOG_COLOR': '1'}):
             with self.subTest(setting=setting):
-                self.env.update(setting)
+                # Each run gets a fresh call log and environment, so one run's xrdp stop
+                # cannot satisfy the next run's check.
+                self.log.write_text('')
+                self.env = {**base, **setting}
                 result = self.run_cli('rdp', 'off')
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn('sudo systemctl stop xrdp xrdp-sesman', self.calls())
-                for key in setting:
-                    del self.env[key]
 
     def test_xrdp_fallback_with_a_log_location_prefix(self):
         """S36b: SYSTEMD_LOG_LOCATION prefixes the systemd 249 message; it is still a missing unit."""
@@ -601,7 +613,7 @@ esac
         """S42: a bus error from the KDE check is reported as such, and KRdp is not started."""
         self.env['LAPTOPCTL_RDP_BACKEND'] = 'krdp'
         self.fake('systemctl', '''case "$*" in
-  "--user is-active --quiet plasma-core.target") echo "Failed to connect to bus: No medium found" >&2; exit 1 ;;
+  "--user is-active plasma-core.target") echo "Failed to connect to bus: No medium found" >&2; exit 1 ;;
   *) exit 0 ;;
 esac
 ''')
@@ -656,10 +668,63 @@ esac
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue([c for c in self.calls() if c.startswith('sudo') and 'xrdp' in c], self.calls())
 
+    OFFLINE_SYSTEMCTL = '''case "${SYSTEMD_OFFLINE,,}" in 1|yes|true|on) offline=1 ;; esac
+[ -n "$SKIP_ONLINE_ONLY" ] && offline=1
+if [ -n "$offline" ]; then
+  case "$*" in
+    *is-enabled*) if [ -n "$SKIP_ONLINE_ONLY" ]; then echo disabled; exit 1; fi; echo enabled; exit 0 ;;
+    *) [ "$SYSTEMD_LOG_LEVEL" = err ] || echo "Running in chroot, ignoring command '$2'" >&2; exit 0 ;;
+  esac
+fi
+case "$*" in
+  "--user is-enabled"*) echo disabled; exit 1 ;;
+  "--user is-active"*) echo inactive; exit 3 ;;
+  *) exit 0 ;;
+esac
+'''
+
+    def test_systemd_offline_is_not_an_answer(self):
+        """S55: with SYSTEMD_OFFLINE true, systemctl skips is-active, start and stop and exits 0.
+        rdp refuses and says why, instead of reading that as a running KRdp or stopping nothing."""
+        self.fake('systemctl', self.OFFLINE_SYSTEMCTL)
+        for value in ('1', 'yes', 'True'):
+            for backend, action in (('auto', 'off'), ('auto', 'on'), ('krdp', 'off'), ('krdp', 'on')):
+                with self.subTest(value=value, backend=backend, action=action):
+                    self.log.write_text('')
+                    self.env.update(SYSTEMD_OFFLINE=value, LAPTOPCTL_RDP_BACKEND=backend)
+                    result = self.run_cli('rdp', action)
+                    self.assertEqual(result.returncode, 1, result.stdout)
+                    self.assertIn('SYSTEMD_OFFLINE is set', result.stderr)
+                    self.assertFalse([c for c in self.calls() if c.startswith('sudo')
+                                      or ('krdpserver' in c and ('start' in c or 'stop' in c))], self.calls())
+        # The auto backend itself is unknown, not KRdp with an unknown state.
+        self.env['LAPTOPCTL_RDP_BACKEND'] = 'auto'
+        self.assertIn('RDP:       KRdp (user)=unknown, xrdp=', self.run_cli('status').stdout)
+        self.log.write_text('')
+        self.env.update(SYSTEMD_OFFLINE='0', LAPTOPCTL_RDP_BACKEND='auto')
+        result = self.run_cli('rdp', 'off')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('sudo systemctl stop xrdp xrdp-sesman', self.calls())
+
+    def test_skipped_query_is_not_an_answer(self):
+        """S55b: systemctl offline for another reason (a chroot) exits 0 with no state word.
+        KRdp detection reads that as unknown, and the KDE check does not take it for a running desktop."""
+        self.fake('systemctl', self.OFFLINE_SYSTEMCTL)
+        self.env['SKIP_ONLINE_ONLY'] = '1'
+        result = self.run_cli('rdp', 'off')
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('KRdp state is unknown', result.stderr)
+        self.env['LAPTOPCTL_RDP_BACKEND'] = 'krdp'
+        result = self.run_cli('rdp', 'on')
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('Cannot tell whether KDE is running: systemctl skipped the query', result.stderr)
+        self.assertFalse([c for c in self.calls() if c.startswith('sudo') or ('krdpserver' in c and ('start' in c or 'stop' in c))],
+                         self.calls())
+
     def test_boot_status_and_kde_check_are_bounded(self):
         """S37: boot status and the KDE check before rdp on time out instead of hanging."""
         self.fake('systemctl', '''case "$*" in
-  get-default|"--user is-active --quiet plasma-core.target") exec sleep 30 ;;
+  get-default|"--user is-active plasma-core.target") exec sleep 30 ;;
   "--user show-environment") echo A=b ;;
   "--user is-enabled"*) echo enabled ;;
   *) exit 0 ;;
