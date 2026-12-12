@@ -55,6 +55,9 @@ def systemctl_offline():
         return False
     try:
         ours, init = os.stat('/'), os.stat('/proc/1/root')
+    except FileNotFoundError:
+        # systemd takes a missing /proc for a chroot.
+        return not Path('/proc/self').exists()
     except OSError:
         return False
     return (ours.st_dev, ours.st_ino) != (init.st_dev, init.st_ino)
@@ -150,17 +153,23 @@ def unit_paths():
     return [Path(line) for line in command('systemd-analyze', 'unit-paths').splitlines() if line.startswith('/')]
 
 
+def drop_in_dirs(uid, paths):
+    # systemd's order: the slice's own directory under every unit path, then
+    # the "user-" prefix directory under every unit path, then the type's.
+    return [directory / name for name in (f'{slice_name(uid)}.d', 'user-.slice.d', 'slice.d')
+            for directory in paths]
+
+
 def drop_ins(uid, paths):
     """Map each drop-in file name to the file systemd reads for it at the slice's next load.
 
     The files on disk count, not the slice's DropInPaths, which lists only what
-    the last load found. Where one name is in several directories, the file
-    under the first unit path wins, as in systemd."""
+    the last load found. Where one name is in several directories, the file in
+    the first directory of drop_in_dirs wins, as in systemd."""
     found = {}
-    for directory in paths:
-        for name in (f'{slice_name(uid)}.d', 'user-.slice.d', 'slice.d'):
-            for path in sorted((directory / name).glob('*.conf')):
-                found.setdefault(path.name, path)
+    for directory in drop_in_dirs(uid, paths):
+        for path in sorted(directory.glob('*.conf')):
+            found.setdefault(path.name, path)
     return found
 
 
@@ -184,11 +193,12 @@ def limits_set_in(path):
 def check_no_overriding_drop_ins(uid, ours, when):
     # systemd reads drop-ins in file-name order and the last one wins, so a
     # file named after ours that sets the same cap replaces ours at the next
-    # load. A file with our name under an earlier unit path hides ours.
+    # load. A file with our name in an earlier directory hides ours.
     paths = unit_paths()
+    dirs = drop_in_dirs(uid, paths)
 
     def rank(path):
-        return next((index for index, directory in enumerate(paths) if path.is_relative_to(directory)), len(paths))
+        return dirs.index(path.parent) if path.parent in dirs else len(dirs)
     problems = []
     for name, path in sorted(drop_ins(uid, paths).items()):
         later = sorted(key for key in limits_set_in(path) if name > ours(key).name)
@@ -285,12 +295,14 @@ def schedule_retry(uid, token, delay=60):
             '_expire', str(uid), token)
 
 
-def restore(uid, token=None, force=True):
+def restore(uid, token=None, force=False):
     state = read_state(uid)
     if state is None or token is not None and state['token'] != token:
         return False
+    # A manual restore checks usage first; the expiry timer (a token) does not.
     cap = state['baseline']['MemoryMax']
-    usage = properties(uid).get('MemoryCurrent', '[not set]') if not force and cap != 'infinity' else '[not set]'
+    check = token is None and not force and cap != 'infinity'
+    usage = properties(uid).get('MemoryCurrent', '[not set]') if check else '[not set]'
     if usage != '[not set]' and int(usage) > int(cap):
         raise RamError(f'{state["user"]} uses {human(usage)}, more than the previous RAM cap of {human(cap)}. '
                        'Finish the job first, or use --force to allow process termination.')

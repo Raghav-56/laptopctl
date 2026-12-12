@@ -135,7 +135,7 @@ laptopctl ram restore USER
 
 `ram set` saves each cap in `/etc/systemd/system.control/user-UID.slice.d/50-<property>.conf`. It reports an error if systemd changed the live caps but did not write those files, for example because `/etc` is read-only. Those caps then last only until the next reboot or systemd reload. systemd reads a slice's drop-in files in file-name order, and the last value wins. `ram set` and `ram boost` refuse to change anything if another drop-in, such as `/etc/systemd/system/user-.slice.d/60-memory.conf`, sorts after laptopctl's file and sets the same cap. The check reads the drop-in directories on disk, so it also finds files the slice has not loaded yet.
 
-Changes require `sudo`; status does not. Changes refuse when systemctl would run offline, which happens when `SYSTEMD_OFFLINE` is set or in a chroot: systemctl would then skip the change and still report success. Timers and temporary state are kept under systemd and `/run/laptopctl-ram`. Existing caps do not change when you install the extension.
+Changes require `sudo`; status does not. Changes refuse when systemctl would run offline, which happens when `SYSTEMD_OFFLINE` is set to true, or in a chroot unless it is set to false: systemctl would then skip the change and still report success. Timers and temporary state are kept under systemd and `/run/laptopctl-ram`. Existing caps do not change when you install the extension.
 
 These limits cover the account's login sessions and user services in `user-UID.slice`. System services in `system.slice` need their own limits. Account caps share the host's capacity; raising a cap does not reserve RAM.
 

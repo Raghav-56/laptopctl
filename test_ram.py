@@ -261,6 +261,24 @@ class RamCommands(unittest.TestCase):
         self.change('boost', 'test-account', '14G')
         self.assertEqual(self.values['MemoryMax'], str(14 * G))
 
+    def test_drop_in_precedence_follows_systemd(self):
+        """S48d: where one file name is in several directories, systemd reads the slice's own directory
+        under every unit path first, then user-.slice.d, then slice.d, and under each the first unit
+        path wins. The check follows the same file."""
+        # A user-61111.slice.d file under a later unit path beats a slice.d file under an earlier one.
+        self.dropin('60-x.conf', '[Slice]\nTasksMax=100\n', 'etc-control', 'slice.d')
+        override = self.dropin('60-x.conf', '[Slice]\nMemoryMax=1G\n', 'etc-system', 'user-61111.slice.d')
+        with self.assertRaisesRegex(ram.RamError, f'{re.escape(str(override))} sets MemoryMax'):
+            self.change('set', 'test-account', '10G')
+        # Under one directory name, the first unit path wins: its file hides the later one.
+        self.dropin('60-x.conf', '[Slice]\nTasksMax=100\n', 'etc-control', 'user-61111.slice.d')
+        self.change('set', 'test-account', '10G')
+        self.assertEqual(self.values['MemoryMax'], str(10 * G))
+        # A slice.d file with the boost's name, even in /etc/systemd/system.control, does not hide it.
+        self.dropin('90-laptopctl-ram.conf', '[Slice]\n', 'etc-control', 'slice.d')
+        self.change('boost', 'test-account', '12G')
+        self.assertEqual(self.values['MemoryMax'], str(12 * G))
+
     def test_set_reports_caps_that_systemd_did_not_save(self):
         """S49: on a read-only /etc, set-property changes the live slice and exits 0 without saving;
         set must say the caps were not saved, including when an older saved file is left behind."""
@@ -532,6 +550,15 @@ class RamParsing(unittest.TestCase):
                             self.assertEqual(code, 1, argv)
                             self.assertIn('running offline', err)
                             self.assertIn('Nothing was changed', err)
+
+    def test_missing_proc_counts_as_a_chroot(self):
+        """S53b: like systemd, a missing /proc means a chroot; a /proc that only denies access does not."""
+        with patch.dict(os.environ, {'SYSTEMD_OFFLINE': '', 'SYSTEMD_IGNORE_CHROOT': ''}):
+            with patch.object(ram.os, 'stat', side_effect=FileNotFoundError), \
+                 patch.object(ram.Path, 'exists', return_value=False):
+                self.assertTrue(ram.systemctl_offline())
+            with patch.object(ram.os, 'stat', side_effect=PermissionError):
+                self.assertFalse(ram.systemctl_offline())
 
     def test_unit_paths_query(self):
         """S48c: the unit paths come from systemd-analyze, in its order."""
