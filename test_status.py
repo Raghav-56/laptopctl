@@ -697,7 +697,9 @@ esac
                     self.assertIn('SYSTEMD_OFFLINE is set', result.stderr)
                     self.assertFalse([c for c in self.calls() if c.startswith('sudo')
                                       or ('krdpserver' in c and ('start' in c or 'stop' in c))], self.calls())
-        self.assertIn('RDP:       KRdp (user)=unknown', self.run_cli('status').stdout)
+        # The auto backend itself is unknown, not KRdp with an unknown state.
+        self.env['LAPTOPCTL_RDP_BACKEND'] = 'auto'
+        self.assertIn('RDP:       KRdp (user)=unknown, xrdp=', self.run_cli('status').stdout)
         self.log.write_text('')
         self.env.update(SYSTEMD_OFFLINE='0', LAPTOPCTL_RDP_BACKEND='auto')
         result = self.run_cli('rdp', 'off')
@@ -715,7 +717,7 @@ esac
         self.env['LAPTOPCTL_RDP_BACKEND'] = 'krdp'
         result = self.run_cli('rdp', 'on')
         self.assertEqual(result.returncode, 1, result.stdout)
-        self.assertIn('Cannot tell whether KDE is running', result.stderr)
+        self.assertIn('Cannot tell whether KDE is running: systemctl skipped the query', result.stderr)
         self.assertFalse([c for c in self.calls() if c.startswith('sudo') or ('krdpserver' in c and ('start' in c or 'stop' in c))],
                          self.calls())
 

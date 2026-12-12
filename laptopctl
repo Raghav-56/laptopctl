@@ -16,9 +16,10 @@ probe() {
 }
 
 # systemctl reads SYSTEMD_OFFLINE as a boolean. When it is true, systemctl
-# skips commands such as is-active, start and stop and exits 0 without asking
-# the service manager. sudo drops the variable, so it matters for the user-level
-# KRdp commands only.
+# skips commands such as is-active, show, status, start and stop and exits 0
+# without asking the service manager. sudo drops the variable, so the root
+# start and stop commands still act. Skipped status queries show "unknown" or
+# nothing; the user-level KRdp commands refuse.
 systemd_offline() {
     case "${SYSTEMD_OFFLINE,,}" in
         1|yes|y|true|t|on) return 0 ;;
@@ -143,9 +144,11 @@ rdp_change() {
             local answer kde
             answer=$(probe systemctl --user is-active plasma-core.target 2>/dev/null)
             kde=$?
-            # Exit 0 counts only with the word "active": a skipped query prints nothing.
-            [ "$kde" -eq 0 ] && [ "$answer" != active ] && kde=1
-            if timed_out "$kde"; then
+            if [ "$kde" -eq 0 ] && [ "$answer" != active ]; then
+                # A query systemctl skipped (running offline) exits 0 and prints nothing.
+                printf 'Cannot tell whether KDE is running: systemctl skipped the query (is it running offline?).\n' >&2
+                return 1
+            elif timed_out "$kde"; then
                 printf 'The user service manager did not answer in time, so it is unknown whether KDE is running.\n' >&2
                 return 1
             elif [ "$kde" -eq 3 ] || [ "$kde" -eq 4 ]; then
