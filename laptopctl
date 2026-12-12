@@ -4,6 +4,11 @@
 # at a fixture tree; controls that write to /sys always use the real paths.
 HOST_ROOT=${LAPTOPCTL_HOST_ROOT:-}
 
+# With SYSTEMD_OFFLINE=1, or in a chroot, systemctl skips commands such as
+# is-active, start and stop, and exits 0 without asking the manager. 0 makes
+# every systemctl here ask the manager.
+export SYSTEMD_OFFLINE=0
+
 # Run a read-only query with a time limit so a wedged daemon cannot hang status.
 probe() {
     local limit=${LAPTOPCTL_PROBE_TIMEOUT:-5}
@@ -194,7 +199,14 @@ disk_status() {
 }
 
 uptime_status() {
-    uptime_text=$(uptime -p 2>/dev/null || echo "unavailable")
+    local uptime_text load_text result
+    uptime_text=$(probe uptime -p 2>/dev/null)
+    result=$?
+    if timed_out "$result"; then
+        uptime_text="unavailable (timed out)"
+    elif [ "$result" -ne 0 ] || [ -z "$uptime_text" ]; then
+        uptime_text="unavailable"
+    fi
     load_text=$(awk 'NR == 1 && $3 != "" { printf "%s, %s, %s", $1, $2, $3 }' "$HOST_ROOT/proc/loadavg" 2>/dev/null)
     if [ -n "$load_text" ]; then
         printf "%s | load %s\n" "$uptime_text" "$load_text"
